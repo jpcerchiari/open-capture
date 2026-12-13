@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.png" width="128" alt=""></p>
+
 # Open Capture
 
 A small, native viewer for capture cards (and any other video input device), written in Rust.
