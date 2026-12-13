@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: macos-arm64
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libv4l-dev libclang-dev
+      - run: cargo build --release --locked
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive target/release/open-capture.exe open-capture-${{ matrix.name }}.zip
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf open-capture-${{ matrix.name }}.tar.gz -C target/release open-capture
+
+      # macOS only shows the camera and microphone permission prompts for an app bundle
+      # that declares why it needs them.
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          app="Open Capture.app"
+          mkdir -p "$app/Contents/MacOS"
+          cp target/release/open-capture "$app/Contents/MacOS/"
+          version="${GITHUB_REF_NAME#v}"
+          sed "s/VERSION/$version/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --keepParent "$app" open-capture-${{ matrix.name }}.zip
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: open-capture-${{ matrix.name }}.*
+          generate_release_notes: true
