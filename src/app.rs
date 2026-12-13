@@ -15,6 +15,7 @@ use crate::formats;
 use crate::gpu::Converter;
 use crate::snapshot;
 use crate::ui;
+use crate::update;
 
 /// How long frames must look like no signal before saying so, to ride out brief glitches.
 const NO_SIGNAL_AFTER: Duration = Duration::from_millis(1500);
@@ -132,6 +133,9 @@ pub struct App {
     saving: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     capture_rate: RateMeter,
     display_rate: RateMeter,
+    update_check: mpsc::Receiver<String>,
+    /// Tag of a newer release, once the check found one.
+    update: Option<String>,
 }
 
 /// A short message over the video, like "Screenshot saved".
@@ -210,6 +214,8 @@ impl App {
             saving: None,
             capture_rate: RateMeter::default(),
             display_rate: RateMeter::default(),
+            update_check: update::check(cc.egui_ctx.clone()),
+            update: None,
         }
     }
 
@@ -403,6 +409,14 @@ impl App {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(tag) = &self.update {
+                    let chip = ui::chip(ui, &format!("⬆ Update {tag}"), ui::OK)
+                        .interact(Sense::click())
+                        .on_hover_text("A new version is out. Click to open its download page.");
+                    if chip.clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(update::page(tag)));
+                    }
+                }
                 let (shown, captured) = (self.display_rate.rate(), self.capture_rate.rate());
                 if captured > 0.0 {
                     let text = if self.settings.frame_gen {
@@ -568,6 +582,12 @@ impl App {
             ui.add_space(6.0);
             ui::section(ui, "ℹ", "About", |ui| {
                 ui.label(format!("Open Capture {}", env!("CARGO_PKG_VERSION")));
+                match &self.update {
+                    Some(tag) => {
+                        ui.hyperlink_to(format!("⬆  Version {tag} is out: download"), update::page(tag));
+                    }
+                    None => ui::caption(ui, "Checks GitHub for new versions at launch."),
+                }
                 ui.hyperlink_to("github.com/jpcerchiari/open-capture", env!("CARGO_PKG_REPOSITORY"));
                 ui::caption(ui, "F11 fullscreen · F12 screenshot · double-click the video for fullscreen");
             });
@@ -841,6 +861,9 @@ impl eframe::App for App {
             }
         }
         self.toasts.retain(|t| t.until > Instant::now());
+        if let Ok(tag) = self.update_check.try_recv() {
+            self.update = Some(tag);
+        }
 
         let no_signal = self
             .no_signal_since

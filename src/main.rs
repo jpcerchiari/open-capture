@@ -10,6 +10,7 @@ mod gpu;
 mod interp;
 mod snapshot;
 mod ui;
+mod update;
 
 fn main() -> eframe::Result {
     // Asks for camera permission on macOS; a no-op elsewhere.
