@@ -61,8 +61,10 @@ struct Settings {
     volume: f32,
     /// Upscale with AMD FSR 1 when the video is shown larger than captured.
     fsr: bool,
-    /// Show a generated frame between each two captured ones, see [`crate::interp`].
+    /// Show generated frames between captured ones, see [`crate::interp`].
     frame_gen: bool,
+    /// Frame rate multiplier with frame generation: 2 or 3.
+    frame_gen_factor: u32,
     /// Holds sound back this long to line it up with the picture, which arrives later.
     audio_delay_ms: f32,
 }
@@ -75,6 +77,7 @@ impl Default for Settings {
             volume: 1.0,
             fsr: true,
             frame_gen: false,
+            frame_gen_factor: 2,
             audio_delay_ms: 0.0,
         }
     }
@@ -122,7 +125,8 @@ pub struct App {
     /// A frame of the current capture had full-range levels.
     full_range_seen: bool,
     /// When the captured frame behind a generated one is due on screen.
-    real_due: Option<Instant>,
+    /// When to show the next frame of a frame generation sequence, and which: step `k` of `n`.
+    next_step: Option<(Instant, u32, u32)>,
     pacer: Pacer,
     audio: Option<Audio>,
     audio_name: Option<String>,
@@ -204,7 +208,7 @@ impl App {
             video: None,
             video_px: None,
             no_signal_since: None,
-            real_due: None,
+            next_step: None,
             full_range_seen: false,
             pacer: Pacer::start(cc.egui_ctx.clone()),
             audio: None,
@@ -433,15 +437,16 @@ impl App {
                     };
                     ui::chip(ui, &text, ui::TEXT);
                 }
-                if self.settings.frame_gen {
-                    // A display refreshing slower than twice the capture rate has no room
-                    // for the generated frames; they then only add delay.
-                    if captured > 0.0 && shown < captured * 1.5 {
+                let n = self.frame_gen_factor();
+                if n > 1 {
+                    // A display refreshing slower than the multiplied rate has no room for the
+                    // generated frames; they then only add delay.
+                    if captured > 0.0 && shown < captured * (n as f32 - 0.5) {
                         ui::chip(ui, "Frame gen: display too slow", ui::WARN).on_hover_text(
                             "This display refreshes too slowly to show the extra frames. Use a faster display or turn frame generation off.",
                         );
                     } else {
-                        ui::chip(ui, "Frame gen", ui::ACCENT_2);
+                        ui::chip(ui, &format!("Frame gen {n}×"), ui::ACCENT_2);
                     }
                 }
                 if self.settings.fsr && self.upscaling() {
@@ -539,11 +544,18 @@ impl App {
     /// How long to hold sound back: the user's setting, plus the half frame that frame
     /// generation delays the picture by.
     fn audio_delay(&self, active: Option<CameraFormat>) -> f32 {
-        let frame_gen = match (self.settings.frame_gen, active) {
-            (true, Some(f)) => 0.5 / f.frame_rate().max(1) as f32,
-            _ => 0.0,
-        };
+        // The real frame shows (n - 1) / n of an interval late.
+        let n = self.frame_gen_factor();
+        let frame_gen = frame_interval(active).as_secs_f32() * (n - 1) as f32 / n as f32;
         self.settings.audio_delay_ms / 1000.0 + frame_gen
+    }
+
+    /// Frame rate multiplier: 1 without frame generation.
+    fn frame_gen_factor(&self) -> u32 {
+        match self.settings.frame_gen {
+            true => self.settings.frame_gen_factor.clamp(2, 3),
+            false => 1,
+        }
     }
 
     fn apply_volume(&self) {
@@ -580,11 +592,21 @@ impl App {
                     &mut self.settings.fsr,
                 );
                 ui.add_space(4.0);
-                ui::switch_row(
+                ui.label("Frame generation");
+                let options = [
+                    (1, "Off".to_string(), None),
+                    (2, "2×".to_string(), None),
+                    (3, "3×".to_string(), None),
+                ];
+                if let Some(n) = ui::segmented(ui, self.frame_gen_factor(), &options) {
+                    self.settings.frame_gen = n > 1;
+                    if n > 1 {
+                        self.settings.frame_gen_factor = n;
+                    }
+                }
+                ui::caption(
                     ui,
-                    "Frame generation",
-                    "Doubles the frame rate with a generated frame between each two captured ones, like Lossless Scaling. Smoother, but frames show half a frame later (about 8 ms at 60 fps) and fast motion can show artifacts.",
-                    &mut self.settings.frame_gen,
+                    "Multiplies the frame rate with generated frames between captured ones, like Lossless Scaling: 60 fps becomes 120 or 180. Smoother, but the picture shows up to a frame later and fast motion can show artifacts. Needs a display that refreshes that fast.",
                 );
             });
             ui.add_space(6.0);
@@ -789,6 +811,11 @@ impl App {
     }
 }
 
+/// Time between captured frames.
+fn frame_interval(active: Option<CameraFormat>) -> Duration {
+    Duration::from_secs(1) / active.map_or(60, |a| a.frame_rate()).max(1)
+}
+
 /// Largest rect with the video's aspect ratio that fits inside `area`, centered.
 fn fit(video: egui::Vec2, area: Rect) -> Rect {
     let scale = (area.width() / video.x).min(area.height() / video.y);
@@ -853,29 +880,38 @@ impl eframe::App for App {
             self.converter.set_full_range(full);
             self.capture_rate.tick();
             self.display_rate.tick();
-            let shown = self.converter.show(&f, upscale_to, self.settings.frame_gen);
+            let factor = self.frame_gen_factor();
+            let shown = self.converter.show(&f, upscale_to, factor);
             self.video = Some((
                 shown.texture,
                 egui::vec2(f.size[0] as f32, f.size[1] as f32),
             ));
-            // The real frame goes up halfway to the next one.
-            self.real_due = shown.real_pending.then(|| {
-                let fps = active.map_or(60, |a| a.frame_rate()).max(1);
-                let at = Instant::now() + Duration::from_secs(1) / fps / 2;
+            // The other generated frames, then the real one, follow evenly spread to the next one.
+            self.next_step = shown.real_pending.then(|| {
+                let at = Instant::now() + frame_interval(active) / factor;
                 self.pacer.wake_at(at);
-                at
+                (at, 1, factor)
             });
             self.no_signal_since = f
                 .no_signal
                 .then(|| self.no_signal_since.unwrap_or_else(Instant::now));
-        } else if let Some(at) = self.real_due
+        } else if let Some((at, k, n)) = self.next_step
             && Instant::now() + Duration::from_millis(1) >= at
         {
+            self.next_step = None;
             if let Some((texture, _)) = &mut self.video {
-                *texture = self.converter.show_real(upscale_to);
+                if k + 1 < n {
+                    *texture = self
+                        .converter
+                        .show_generated(upscale_to, (k + 1) as f32 / n as f32);
+                    let next = at + frame_interval(active) / n;
+                    self.pacer.wake_at(next);
+                    self.next_step = Some((next, k + 1, n));
+                } else {
+                    *texture = self.converter.show_real(upscale_to);
+                }
                 self.display_rate.tick();
             }
-            self.real_due = None;
         }
 
         if let Some(rx) = &self.saving

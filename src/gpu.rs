@@ -36,8 +36,8 @@ pub struct Converter {
 /// What [`Converter::show`] put on screen.
 pub struct Shown {
     pub texture: egui::TextureId,
-    /// A generated frame is showing: show the real one with [`Converter::show_real`] half a
-    /// frame interval later.
+    /// A generated frame is showing: the next ones follow with [`Converter::show_generated`]
+    /// and [`Converter::show_real`], evenly spread over the frame interval.
     pub real_pending: bool,
 }
 
@@ -404,7 +404,7 @@ impl Converter {
     /// physical pixels) larger than the frame, it is upscaled to exactly that size with FSR 1.
     /// With `generate`, what shows first is a frame generated between the previous one and
     /// this one; this one is then due half a frame interval later.
-    pub fn show(&mut self, frame: &Frame, upscale_to: Option<[u32; 2]>, generate: bool) -> Shown {
+    pub fn show(&mut self, frame: &Frame, upscale_to: Option<[u32; 2]>, generate: u32) -> Shown {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let source = self.render(frame, upscale_to, generate, &mut encoder);
         self.queue.submit([encoder.finish()]);
@@ -412,6 +412,20 @@ impl Converter {
             texture: self.texture_of(source, upscale_to),
             real_pending: source == Source::Mid,
         }
+    }
+
+    /// Shows another generated frame, at time `t` between the previous and latest captured ones.
+    pub fn show_generated(&mut self, upscale_to: Option<[u32; 2]>, t: f32) -> egui::TextureId {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(target) = &self.target {
+            self.interpolator
+                .draw(&self.queue, &mut encoder, &target.mid, t);
+        }
+        if let Some(to) = self.upscale_size(upscale_to) {
+            self.upscale(to, Source::Mid, &mut encoder);
+        }
+        self.queue.submit([encoder.finish()]);
+        self.texture_of(Source::Mid, upscale_to)
     }
 
     /// Shows the latest captured frame, after [`Shown::real_pending`].
@@ -439,20 +453,29 @@ impl Converter {
         id.expect("registered when built")
     }
 
-    /// Records every pass for `frame` and returns which image ends up to be shown.
+    /// Records every pass for `frame` and returns which image ends up to be shown. With frame
+    /// generation, `generate` is the frame rate multiplier and the first generated frame is
+    /// drawn, a `1 / generate` of the way from the previous frame.
     fn render(
         &mut self,
         frame: &Frame,
         upscale_to: Option<[u32; 2]>,
-        generate: bool,
+        generate: u32,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Source {
-        self.convert(frame, generate, encoder);
+        self.convert(frame, generate > 1, encoder);
         let target = self.target.as_ref().expect("converted");
-        let source = if generate && target.has_prev {
+        let source = if generate > 1 && target.has_prev {
             let t = target;
-            self.interpolator
-                .run(&self.device, encoder, &t.prev, &t.output, &t.mid);
+            self.interpolator.run(
+                &self.device,
+                &self.queue,
+                encoder,
+                &t.prev,
+                &t.output,
+                &t.mid,
+                1.0 / generate as f32,
+            );
             Source::Mid
         } else {
             Source::Real
@@ -647,7 +670,7 @@ mod tests {
     fn convert_on_gpu(frame: Frame, upscale_to: Option<[u32; 2]>) -> Option<Vec<[u8; 4]>> {
         let mut conv = gpu()?;
         let mut encoder = conv.device.create_command_encoder(&Default::default());
-        conv.render(&frame, upscale_to, false, &mut encoder);
+        conv.render(&frame, upscale_to, 1, &mut encoder);
         conv.queue.submit([encoder.finish()]);
         let texture = match &conv.upscale {
             Some(u) => &u.output,
@@ -765,7 +788,7 @@ mod tests {
         let mut sources = vec![];
         for f in [frame(0, 0), frame(8, 4)] {
             let mut encoder = conv.device.create_command_encoder(&Default::default());
-            sources.push(conv.render(&f, None, true, &mut encoder));
+            sources.push(conv.render(&f, None, 2, &mut encoder));
             conv.queue.submit([encoder.finish()]);
         }
         assert_eq!(sources, [Source::Real, Source::Mid]);
@@ -789,6 +812,80 @@ mod tests {
     }
 
     #[test]
+    fn moving_object_keeps_its_edges() {
+        // A 96 px noise square moving 12 px right over a still noise background. Around its
+        // edges, background gets covered and uncovered: the hard case for frame generation.
+        fn noise(x: i32, y: i32, seed: u32) -> u8 {
+            let h =
+                (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263) ^ seed;
+            ((h ^ (h >> 13)).wrapping_mul(1_274_126_177) >> 24) as u8
+        }
+        let (w, h) = (320, 192);
+        let (x0, y0, side) = (96, 48, 96);
+        let image = |dx: i32| -> Vec<u8> {
+            (0..h)
+                .flat_map(|y| {
+                    (0..w).map(move |x| {
+                        let inside =
+                            (x0 + dx..x0 + dx + side).contains(&x) && (y0..y0 + side).contains(&y);
+                        match inside {
+                            true => noise(x - dx, y, 7),
+                            false => noise(x, y, 1),
+                        }
+                    })
+                })
+                .flat_map(|v| [v, v, v, 255])
+                .collect()
+        };
+        let frame = |dx| Frame {
+            size: [w as u32, h as u32],
+            pixels: Pixels::Rgba(image(dx)),
+            no_signal: false,
+            full_range: false,
+        };
+        let Some(mut conv) = gpu() else {
+            return eprintln!("no GPU adapter, skipped");
+        };
+        for f in [frame(0), frame(12)] {
+            let mut encoder = conv.device.create_command_encoder(&Default::default());
+            conv.render(&f, None, 2, &mut encoder);
+            conv.queue.submit([encoder.finish()]);
+        }
+        // Pixels within 16 px of the square's edges at any of the three times.
+        let near_edge = |x: i32, y: i32| {
+            let (l, r, t, b) = (x0 - 16, x0 + 12 + side + 16, y0 - 16, y0 + side + 16);
+            let outer = (l..r).contains(&x) && (t..b).contains(&y);
+            let inner = (x0 + 12 + 16..x0 + side - 16).contains(&x)
+                && (y0 + 16..y0 + side - 16).contains(&y);
+            outer && !inner
+        };
+        let band: Vec<usize> = (0..h)
+            .flat_map(|y| {
+                (0..w)
+                    .filter(move |&x| near_edge(x, y))
+                    .map(move |x| (y * w + x) as usize)
+            })
+            .collect();
+        let error = |got: &[[u8; 4]], want: Vec<u8>| {
+            band.iter()
+                .map(|&i| (got[i][0] as f32 - want[i * 4] as f32).abs())
+                .sum::<f32>()
+                / band.len() as f32
+        };
+        let mid = &conv.target.as_ref().unwrap().mid;
+        // Halfway, as with 2x; averaging the two vectors at the edges gave 14.4.
+        let half = error(&read(&conv, mid), image(6));
+        assert!(half < 9.0, "edges off by {half} halfway");
+        // A third of the way, as the first frame of 3x.
+        let mut encoder = conv.device.create_command_encoder(&Default::default());
+        conv.interpolator
+            .draw(&conv.queue, &mut encoder, mid, 1.0 / 3.0);
+        conv.queue.submit([encoder.finish()]);
+        let third = error(&read(&conv, mid), image(4));
+        assert!(third < 9.0, "edges off by {third} a third of the way");
+    }
+
+    #[test]
     fn full_range_keeps_levels() {
         // Neutral grey at luma 235: white when limited, 235 when full range.
         let frame = || Frame {
@@ -803,7 +900,7 @@ mod tests {
         let mut level = |full| {
             conv.set_full_range(full);
             let mut encoder = conv.device.create_command_encoder(&Default::default());
-            conv.render(&frame(), None, false, &mut encoder);
+            conv.render(&frame(), None, 1, &mut encoder);
             conv.queue.submit([encoder.finish()]);
             read(&conv, &conv.target.as_ref().unwrap().output)[0]
         };

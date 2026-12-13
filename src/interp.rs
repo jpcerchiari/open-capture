@@ -1,4 +1,4 @@
-//! Frame generation: draws the frame halfway between two captured frames, see `interp.wgsl`.
+//! Frame generation: draws frames between two captured frames, see `interp.wgsl`.
 
 use eframe::egui_wgpu::wgpu;
 use wgpu::util::DeviceExt;
@@ -19,6 +19,8 @@ pub struct Interpolator {
     sampler: wgpu::Sampler,
     /// Stands in for the parent vectors of the coarsest level, which it doesn't read.
     dummy: wgpu::Texture,
+    /// The [`Interp`](interp.wgsl) uniform: the generated frame's time.
+    params: wgpu::Buffer,
     steps: Option<Steps>,
 }
 
@@ -119,6 +121,12 @@ impl Interpolator {
                 ..Default::default()
             }),
             dummy: storage_texture(device, [1, 1]),
+            params: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("interp params"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             steps: None,
         }
     }
@@ -128,15 +136,18 @@ impl Interpolator {
         self.steps = None;
     }
 
-    /// Draws the frame halfway between `a` and `b` into `mid`, all three the same size and
-    /// the same textures on every call until [`Self::reset`].
+    /// Finds the motion from `a` to `b` and draws the frame at time `t` (0 = a, 1 = b) into
+    /// `mid`, all three the same size and the same textures on every call until [`Self::reset`].
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         a: &wgpu::Texture,
         b: &wgpu::Texture,
         mid: &wgpu::Texture,
+        t: f32,
     ) {
         if self.steps.is_none() {
             self.steps = Some(self.build(device, a, b));
@@ -154,6 +165,24 @@ impl Interpolator {
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
         }
+        self.draw(queue, encoder, mid, t);
+    }
+
+    /// Draws another frame at time `t` from the motion the last [`Self::run`] found. Each time
+    /// needs its own submission, since they share one parameter buffer.
+    pub fn draw(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        mid: &wgpu::Texture,
+        t: f32,
+    ) {
+        let Some(steps) = &self.steps else { return };
+        let params: Vec<u8> = [t, 0.0, 0.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        queue.write_buffer(&self.params, 0, &params);
         crate::gpu::draw(encoder, &self.interp, &steps.interp, mid);
     }
 
@@ -245,6 +274,7 @@ impl Interpolator {
                 (8, tex(&view(b))),
                 (9, tex(&view(&smooth))),
                 (10, wgpu::BindingResource::Sampler(&self.sampler)),
+                (11, self.params.as_entire_binding()),
             ],
         );
         Steps { compute, interp }

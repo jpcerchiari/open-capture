@@ -1,4 +1,4 @@
-// Frame generation: draws the frame halfway between two captured ones.
+// Frame generation: draws frames between two captured ones.
 //
 // Bilateral block motion estimation, as frame-rate converters in TVs do: for each 8x8 block of
 // the *middle* frame, find the motion d for which a(p - d/2) best matches b(p + d/2). Working on
@@ -28,6 +28,15 @@ struct Search {
 @group(0) @binding(8) var rgb_b: texture_2d<f32>;
 @group(0) @binding(9) var flow: texture_2d<f32>;
 @group(0) @binding(10) var linear: sampler;
+@group(0) @binding(11) var<uniform> interp_params: Interp;
+
+struct Interp {
+    // Where the generated frame sits between a (0) and b (1).
+    t: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+}
 
 const BLOCK: i32 = 8;
 
@@ -124,29 +133,41 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
-// Block vectors interpolated between block centres, so motion varies smoothly per pixel.
-fn flow_at(p: vec2<f32>) -> vec3<f32> {
-    let g = p / f32(BLOCK) - 0.5;
+// Samples both frames along motion `d` for time `t`: the blend, and how much the two disagree.
+fn warp(p: vec2<f32>, d: vec2<f32>, t: f32) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(rgb_b));
+    let a = textureSampleLevel(rgb_a, linear, (p - d * t) / size, 0.0).rgb;
+    let b = textureSampleLevel(rgb_b, linear, (p + d * (1.0 - t)) / size, 0.0).rgb;
+    return vec4<f32>(mix(a, b, t), dot(abs(a - b), vec3<f32>(1.0 / 3.0)));
+}
+
+// Each pixel tries the vectors of its 4 nearest blocks, weighted by distance and by how well
+// the two frames agree along each. Where blocks of different motion meet (an object over a
+// background), the pixel takes the vector that fits it instead of an average that fits neither.
+@fragment
+fn interp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let t = interp_params.t;
+    let g = pos.xy / f32(BLOCK) - 0.5;
     let g0 = floor(g);
     let f = g - g0;
     let last = vec2<i32>(textureDimensions(flow)) - 1;
-    let i0 = vec2<i32>(g0);
-    let v00 = textureLoad(flow, clamp(i0, vec2<i32>(0), last), 0).xyz;
-    let v10 = textureLoad(flow, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), last), 0).xyz;
-    let v01 = textureLoad(flow, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), last), 0).xyz;
-    let v11 = textureLoad(flow, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), last), 0).xyz;
-    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
-}
-
-@fragment
-fn interp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let size = vec2<f32>(textureDimensions(rgb_b));
-    let m = flow_at(pos.xy);
-    let half = m.xy * 0.5;
-    let a = textureSampleLevel(rgb_a, linear, (pos.xy - half) / size, 0.0).rgb;
-    let b = textureSampleLevel(rgb_b, linear, (pos.xy + half) / size, 0.0).rgb;
+    var sum = vec3<f32>(0.0);
+    var total = 0.0;
+    var cost = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<i32>(i & 1, i >> 1u);
+        let near = select(1.0 - f, f, o == vec2<i32>(1));
+        let w_dist = near.x * near.y;
+        let v = textureLoad(flow, clamp(vec2<i32>(g0) + o, vec2<i32>(0), last), 0).xyz;
+        let s = warp(pos.xy, v.xy, t);
+        let w = w_dist * exp(-40.0 * s.w);
+        sum += w * s.rgb;
+        total += w;
+        cost += w_dist * v.z;
+    }
+    let warped = sum / max(total, 1e-30);
     // Where nothing matched (scene cuts, things appearing), cross-fade instead of warping.
     let p = vec2<i32>(pos.xy);
-    let fade = 0.5 * (textureLoad(rgb_a, p, 0).rgb + textureLoad(rgb_b, p, 0).rgb);
-    return vec4<f32>(mix(0.5 * (a + b), fade, smoothstep(0.06, 0.15, m.z)), 1.0);
+    let fade = mix(textureLoad(rgb_a, p, 0).rgb, textureLoad(rgb_b, p, 0).rgb, t);
+    return vec4<f32>(mix(warped, fade, smoothstep(0.06, 0.15, cost)), 1.0);
 }

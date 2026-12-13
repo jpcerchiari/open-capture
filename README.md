@@ -11,12 +11,15 @@ Plug in your capture card, pick it from the list and play — no OBS scene setup
 - Detects every capture card connected, and notices cards being plugged in or out
 - Resolution and frame rate menus built from what the selected card supports:
   frame rates the current resolution can't do are greyed out
-- Plays the card's audio through your speakers, matched to the card automatically, with volume control
-- Remembers the last card and each card's resolution, frame rate and audio choice
+- Plays the card's audio through your speakers with low latency, matched to the card automatically, with volume control and a delay to line sound up with the picture
+- Remembers the last card and each card's resolution, frame rate, audio and color range choice
+- Detects full-range (0-255) video, with a manual override, so blacks and whites look right
 - Fullscreen with letterboxing that keeps the aspect ratio
 - Sharp upscaling with AMD FSR 1 on the GPU when the video is shown larger than captured (e.g. 720p60 on a 1080p or larger screen)
-- Optional frame generation on the GPU that doubles the frame rate (e.g. 60 to 120 fps), like Lossless Scaling, at the cost of half a frame of delay
-- The mouse pointer hides after 2 seconds still over the video
+- Optional frame generation on the GPU that doubles or triples the frame rate (e.g. 60 to 120 or 180 fps), like Lossless Scaling, at the cost of up to a frame of delay
+- Player-style interface: controls float over the video and hide, with the mouse pointer, when the mouse stays still
+- Screenshots with F12, saved as PNG to Pictures/Open Capture
+- Shows captured and displayed frame rates, and tells when a new version is out
 - Cross-platform: Windows (Media Foundation), Linux (V4L2) and macOS (AVFoundation)
 
 ## Download
