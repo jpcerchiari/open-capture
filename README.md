@@ -16,6 +16,7 @@ Plug in your capture card, pick it from the list and play — no OBS scene setup
 - Fullscreen with letterboxing that keeps the aspect ratio
 - Sharp upscaling with AMD FSR 1 on the GPU when the video is shown larger than captured (e.g. 720p60 on a 1080p or larger screen)
 - Optional frame generation on the GPU that doubles the frame rate (e.g. 60 to 120 fps), like Lossless Scaling, at the cost of half a frame of delay
+- The mouse pointer hides after 2 seconds still over the video
 - Cross-platform: Windows (Media Foundation), Linux (V4L2) and macOS (AVFoundation)
 
 ## Download

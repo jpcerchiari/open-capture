@@ -14,6 +14,8 @@ use crate::gpu::Converter;
 
 /// How long frames must look like no signal before saying so, to ride out brief glitches.
 const NO_SIGNAL_AFTER: Duration = Duration::from_millis(1500);
+/// The mouse pointer hides when left still over the video this long, as video players do.
+const HIDE_POINTER_AFTER: f32 = 2.0;
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 enum AudioChoice {
@@ -496,6 +498,17 @@ impl eframe::App for App {
                 let video = ui.interact(area, ui.scope_id().with("video"), Sense::click());
                 if video.double_clicked() {
                     self.set_fullscreen(!self.fullscreen);
+                }
+                if video.hovered() {
+                    let still = ui.input(|i| i.pointer.time_since_last_movement());
+                    if still >= HIDE_POINTER_AFTER {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                    } else {
+                        // Without video frames nothing else repaints when it is time to hide.
+                        ui.ctx().request_repaint_after(Duration::from_secs_f32(
+                            HIDE_POINTER_AFTER - still,
+                        ));
+                    }
                 }
             });
     }
