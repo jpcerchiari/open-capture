@@ -12,7 +12,7 @@ use crate::audio::Audio;
 use crate::capture::Capture;
 use crate::devices::{self, Devices, Watcher};
 use crate::formats;
-use crate::gpu::Converter;
+use crate::gpu::{Converter, Upscaler};
 use crate::record::{self, Recording};
 use crate::snapshot;
 use crate::ui;
@@ -72,6 +72,8 @@ struct Settings {
     ambient: bool,
     /// Anti-aliases the picture before FSR upscales it.
     smooth_edges: bool,
+    /// How to upscale, when `fsr` is on.
+    upscaler: Upscaler,
 }
 
 impl Default for Settings {
@@ -86,7 +88,18 @@ impl Default for Settings {
             audio_delay_ms: 0.0,
             ambient: true,
             smooth_edges: true,
+            upscaler: Upscaler::Fsr,
         }
+    }
+}
+
+/// The menu's name for upscaling off, or with `u`.
+fn upscaler_name(u: Option<Upscaler>) -> &'static str {
+    match u {
+        None => "Off",
+        Some(Upscaler::Fsr) => "FSR",
+        Some(Upscaler::Anime4k3d) => "Anime4K 3D",
+        Some(Upscaler::Anime4k) => "Anime4K",
     }
 }
 
@@ -551,6 +564,8 @@ enum Value {
     Level(f32),
     On(bool),
     Factor(u32),
+    /// Upscaling off, or with this upscaler.
+    Upscale(Option<Upscaler>),
 }
 
 /// The index `delta` steps from `current` among `len` options, stopping at the ends, or
@@ -776,7 +791,17 @@ impl App {
                 (list, Some(self.fullscreen as usize))
             }
             Setting::Ambient => on_off(self.settings.ambient),
-            Setting::Fsr => on_off(self.settings.fsr),
+            Setting::Fsr => {
+                let all = [Upscaler::Fsr, Upscaler::Anime4k3d, Upscaler::Anime4k];
+                let list: Vec<_> = std::iter::once(None)
+                    .chain(all.map(Some))
+                    .map(|u| (upscaler_name(u).to_string(), Value::Upscale(u)))
+                    .collect();
+                let now = list.iter().position(|(_, v)| {
+                    *v == Value::Upscale(self.settings.fsr.then_some(self.settings.upscaler))
+                });
+                (list, now)
+            }
             Setting::SmoothEdges => on_off(self.settings.smooth_edges),
             Setting::FrameGen => {
                 let list = vec![
@@ -822,8 +847,13 @@ impl App {
             (_, Value::Level(ms)) => self.settings.audio_delay_ms = ms,
             (Setting::Display, Value::On(on)) => self.set_fullscreen(on),
             (Setting::Ambient, Value::On(on)) => self.settings.ambient = on,
-            (Setting::SmoothEdges, Value::On(on)) => self.settings.smooth_edges = on,
-            (_, Value::On(on)) => self.settings.fsr = on,
+            (_, Value::On(on)) => self.settings.smooth_edges = on,
+            (_, Value::Upscale(u)) => {
+                self.settings.fsr = u.is_some();
+                if let Some(u) = u {
+                    self.settings.upscaler = u;
+                }
+            }
             (_, Value::Factor(n)) => {
                 self.settings.frame_gen = n > 1;
                 if n > 1 {
@@ -906,15 +936,15 @@ impl App {
                     .into(),
             ),
             Setting::Fsr => (
-                "FSR upscaling",
+                "Upscaling",
                 none(),
-                "Sharper upscaling with AMD FSR 1 when the picture is shown larger than captured."
+                "How the picture is enlarged when shown larger than captured: AMD FSR 1, or one of Anime4K's neural networks, which redraw detail at twice the size. Anime4K 3D is trained on 3D games and smooths their edges; Anime4K on animation."
                     .into(),
             ),
             Setting::SmoothEdges => (
                 "Smooth edges",
                 none(),
-                "Softens the stair-stepped edges of games drawn at low resolution, before FSR enlarges them. Needs FSR upscaling."
+                "Softens the stair-stepped edges of games drawn at low resolution, before FSR enlarges them. Applies to FSR upscaling only."
                     .into(),
             ),
             Setting::FrameGen => (
@@ -1138,7 +1168,7 @@ impl App {
                 .zip(self.video)
                 .is_some_and(|([w, _], (_, size))| w as f32 > size.x);
             if self.settings.fsr && upscaled {
-                notes.push("FSR".into());
+                notes.push(upscaler_name(Some(self.settings.upscaler)).into());
             }
             let mut y = number.bottom() + 2.0;
             if n > 1 && shown < captured * (n as f32 - 0.5) {
@@ -1605,6 +1635,7 @@ impl eframe::App for App {
             let full = self.full_range();
             self.converter.set_full_range(full);
             self.converter.set_smooth_edges(self.settings.smooth_edges);
+            self.converter.set_upscaler(self.settings.upscaler);
             self.capture_rate.tick();
             self.display_rate.tick();
             let factor = self.frame_gen_factor();

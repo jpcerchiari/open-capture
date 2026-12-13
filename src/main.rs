@@ -5,6 +5,7 @@ mod ambient;
 mod app;
 mod audio;
 mod capture;
+mod cnn;
 mod devices;
 mod formats;
 mod gpu;

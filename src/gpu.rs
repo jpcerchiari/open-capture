@@ -10,6 +10,7 @@ use eframe::egui_wgpu::{self, wgpu};
 
 use crate::ambient::Ambient;
 use crate::capture::{Frame, Pixels};
+use crate::cnn;
 use crate::interp::Interpolator;
 
 pub struct Converter {
@@ -29,6 +30,9 @@ pub struct Converter {
     linear: wgpu::Sampler,
     /// Anti-alias the picture before upscaling it.
     smooth_edges: bool,
+    upscaler: Upscaler,
+    /// The network of the last neural upscaler used, kept while it is.
+    network: Option<cnn::Network>,
     fsr_layout: wgpu::BindGroupLayout,
     fsr_params: wgpu::Buffer,
     upscale: Option<Upscale>,
@@ -58,10 +62,25 @@ enum Source {
     Mid = 1,
 }
 
-/// FSR resources for one input and output size.
+/// How to upscale.
+#[derive(Clone, Copy, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Upscaler {
+    /// AMD FSR 1.
+    #[default]
+    Fsr,
+    /// Anime4K's network for 3D graphics, see [`cnn::Kind::Graphics3d`].
+    Anime4k3d,
+    /// Anime4K's network for animation, see [`cnn::Kind::Animation`].
+    Anime4k,
+}
+
+/// Upscaling resources for one input and output size and upscaler.
 struct Upscale {
     from: [u32; 2],
     to: [u32; 2],
+    upscaler: Upscaler,
+    /// For the neural upscalers.
+    cnn: Option<cnn::Run>,
     /// Indexed by [`Source`].
     easu_groups: [wgpu::BindGroup; 2],
     /// FXAA from each [`Source`], into `smoothed` at the input size, read by `easu_smoothed`.
@@ -110,6 +129,18 @@ pub(crate) fn fullscreen_pipeline(
     fragment: &str,
     layout: Option<&wgpu::BindGroupLayout>,
 ) -> wgpu::RenderPipeline {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    fullscreen_pipeline_to(device, module, fragment, layout, format)
+}
+
+/// [`fullscreen_pipeline`] into a target of another `format`.
+pub(crate) fn fullscreen_pipeline_to(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    fragment: &str,
+    layout: Option<&wgpu::BindGroupLayout>,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
     let pipeline_layout = layout.map(|layout| {
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(fragment),
@@ -130,7 +161,7 @@ pub(crate) fn fullscreen_pipeline(
             module,
             entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            targets: &[Some(format.into())],
         }),
         primitive: Default::default(),
         depth_stencil: None,
@@ -165,7 +196,7 @@ pub(crate) fn draw(
     pass.draw(0..3, 0..1);
 }
 
-fn create_texture(
+pub(crate) fn create_texture(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     [width, height]: [u32; 2],
@@ -351,6 +382,8 @@ impl Converter {
             fxaa_layout,
             linear,
             smooth_edges: false,
+            upscaler: Upscaler::Fsr,
+            network: None,
             fsr_layout,
             fsr_params,
             upscale: None,
@@ -410,6 +443,10 @@ impl Converter {
     }
 
     /// Sets whether captured YCbCr uses the full 0-255 range; applies from the next frame.
+    pub fn set_upscaler(&mut self, upscaler: Upscaler) {
+        self.upscaler = upscaler;
+    }
+
     pub fn set_smooth_edges(&mut self, on: bool) {
         self.smooth_edges = on;
     }
@@ -531,7 +568,7 @@ impl Converter {
         if self
             .upscale
             .as_ref()
-            .is_none_or(|u| u.from != from || u.to != to)
+            .is_none_or(|u| u.from != from || u.to != to || u.upscaler != self.upscaler)
         {
             let params: Vec<u8> = [to[0] as f32, to[1] as f32, (-SHARPNESS_STOPS).exp2(), 0.0]
                 .iter()
@@ -597,10 +634,26 @@ impl Converter {
                 })
             };
             let fxaa_groups = [fxaa_group(&target.output), fxaa_group(&target.mid)];
+            let kind = match self.upscaler {
+                Upscaler::Fsr => None,
+                Upscaler::Anime4k3d => Some(cnn::Kind::Graphics3d),
+                Upscaler::Anime4k => Some(cnn::Kind::Animation),
+            };
+            if let Some(kind) = kind
+                && self.network.as_ref().is_none_or(|n| n.kind != kind)
+            {
+                self.network = Some(cnn::Network::new(&self.device, kind));
+            }
+            let cnn = kind.and(self.network.as_ref()).map(|n| {
+                let pictures = [&target.output, &target.mid];
+                n.prepare(&self.device, &self.queue, pictures, from, to)
+            });
             register(&self.renderer, &self.device, &output, &mut self.upscaled_id);
             self.upscale = Some(Upscale {
                 from,
                 to,
+                upscaler: self.upscaler,
+                cnn,
                 easu_groups,
                 fxaa_groups,
                 smoothed,
@@ -611,6 +664,9 @@ impl Converter {
             });
         }
         let u = self.upscale.as_ref().expect("built above");
+        if let (Some(run), Some(network)) = (&u.cnn, &self.network) {
+            return network.run(encoder, run, source as usize, &u.output);
+        }
         let easu_group = if self.smooth_edges {
             draw(
                 encoder,
@@ -835,6 +891,47 @@ mod tests {
             assert!(row[10..].iter().all(|&p| close(p, WHITE)), "{row:?}");
             // At the edge, values stay between the two colours.
             assert!(row.iter().all(|p| p[0] >= 252 && p[3] == 255), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn anime4k_upscales_keeping_flat_areas_and_the_edge() {
+        // 16x16, black above a diagonal, white below it.
+        let rgba: Vec<u8> = (0..16)
+            .flat_map(|y| (0..16).flat_map(move |x| if y > x { [255; 4] } else { [0, 0, 0, 255] }))
+            .collect();
+        let frame = Frame {
+            size: [16, 16],
+            pixels: Pixels::Rgba(rgba),
+            no_signal: false,
+            full_range: false,
+        };
+        for upscaler in [Upscaler::Anime4k3d, Upscaler::Anime4k] {
+            let Some(mut conv) = gpu() else {
+                return eprintln!("no GPU adapter, skipped");
+            };
+            conv.set_upscaler(upscaler);
+            let mut encoder = conv.device.create_command_encoder(&Default::default());
+            conv.render(&frame, Some([32, 32]), 1, &mut encoder);
+            conv.queue.submit([encoder.finish()]);
+            let out = read(&conv, &conv.upscale.as_ref().unwrap().output);
+            let at = |x: usize, y: usize| out[y * 32 + x];
+            // Far from the edge the picture stays flat, and the edge stays where it was.
+            assert!(
+                at(28, 2)[..3].iter().all(|&c| c <= 8),
+                "{upscaler:?} {:?}",
+                at(28, 2)
+            );
+            assert!(
+                at(2, 28)[..3].iter().all(|&c| c >= 247),
+                "{upscaler:?} {:?}",
+                at(2, 28)
+            );
+            assert!(at(20, 8)[0] <= 8 && at(8, 20)[0] >= 247, "{upscaler:?}");
+            assert!(
+                out.iter()
+                    .all(|p| p[3] == 255 && p[0] == p[1] && p[1] == p[2])
+            );
         }
     }
 
