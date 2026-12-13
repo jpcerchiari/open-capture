@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use nokhwa::Camera;
+
+use crate::formats;
 use nokhwa::pixel_format::RgbAFormat;
 use nokhwa::utils::{CameraFormat, CameraIndex, RequestedFormat, RequestedFormatType};
 
@@ -69,10 +71,21 @@ fn run(
     ctx: &egui::Context,
 ) -> Result<(), nokhwa::NokhwaError> {
     let open = |req| Camera::new(index.clone(), RequestedFormat::new::<RgbAFormat>(req));
-    // A saved format the device no longer offers falls back to its best one.
-    let mut cam = match format.map(|f| open(RequestedFormatType::Exact(f))) {
-        Some(Ok(cam)) => cam,
-        _ => open(RequestedFormatType::AbsoluteHighestResolution)?,
+    let (mut cam, chosen) = match format.map(|f| open(RequestedFormatType::Exact(f))) {
+        Some(Ok(cam)) => (cam, format),
+        // Nothing saved, or the device no longer offers it. We choose ourselves because the
+        // driver's "highest" pick can be absurd (2560x1600 on MS2130 cards).
+        _ => {
+            let mut cam = open(RequestedFormatType::None)?;
+            let all = cam.compatible_camera_formats().unwrap_or_default();
+            let chosen = formats::default_format(&all);
+            if let Some(f) = chosen {
+                cam.set_camera_requset(RequestedFormat::new::<RgbAFormat>(
+                    RequestedFormatType::Exact(f),
+                ))?;
+            }
+            (cam, chosen)
+        }
     };
 
     let mut formats = cam.compatible_camera_formats().unwrap_or_default();
@@ -83,7 +96,9 @@ fn run(
     {
         let mut s = state.lock().unwrap();
         s.formats = formats;
-        s.active = Some(cam.camera_format());
+        // Media Foundation reads the frame rate back as 1 fps even while streaming at 50,
+        // so report the format we asked for.
+        s.active = chosen.or(Some(cam.camera_format()));
     }
 
     while !stop.load(Ordering::Relaxed) {

@@ -47,6 +47,23 @@ pub fn pick(formats: &[CameraFormat], res: Resolution, fps: u32) -> Option<Camer
         .copied()
 }
 
+/// Format used when none is saved: 1080p (what consoles and PCs usually output) at its best
+/// rate, else the largest resolution offered at the device's highest rate.
+pub fn default_format(formats: &[CameraFormat]) -> Option<CameraFormat> {
+    let fhd = Resolution::new(1920, 1080);
+    let res = if formats.iter().any(|f| f.resolution() == fhd) {
+        fhd
+    } else {
+        let top = formats.iter().map(|f| f.frame_rate()).max()?;
+        formats
+            .iter()
+            .filter(|f| f.frame_rate() == top)
+            .map(|f| f.resolution())
+            .max_by_key(|r| (r.width(), r.height()))?
+    };
+    pick(formats, res, u32::MAX)
+}
+
 fn decode_cost(format: FrameFormat) -> u8 {
     match format {
         FrameFormat::RAWRGB | FrameFormat::RAWBGR | FrameFormat::GRAY => 0,
@@ -94,5 +111,28 @@ mod tests {
         let uhd = pick(&card(), Resolution::new(3840, 2160), 60).unwrap();
         assert_eq!(uhd.frame_rate(), 30);
         assert!(pick(&card(), Resolution::new(640, 480), 30).is_none());
+    }
+
+    #[test]
+    fn defaults_to_1080p_at_best_rate() {
+        let f = default_format(&card()).unwrap();
+        assert_eq!((f.width(), f.height(), f.frame_rate()), (1920, 1080, 60));
+        // MS2130 cards: the driver's own "highest" pick was 2560x1600 at 1 fps.
+        let ms2130 = [
+            fmt(2560, 1600, 50, FrameFormat::MJPEG),
+            fmt(1920, 1080, 50, FrameFormat::NV12),
+            fmt(1920, 1080, 30, FrameFormat::NV12),
+        ];
+        let f = default_format(&ms2130).unwrap();
+        assert_eq!(
+            (f.width(), f.frame_rate(), f.format()),
+            (1920, 50, FrameFormat::NV12)
+        );
+        let no_fhd = [
+            fmt(2560, 1440, 30, FrameFormat::MJPEG),
+            fmt(1280, 720, 60, FrameFormat::YUYV),
+        ];
+        assert_eq!(default_format(&no_fhd).unwrap().width(), 1280);
+        assert!(default_format(&[]).is_none());
     }
 }
