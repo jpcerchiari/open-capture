@@ -68,11 +68,12 @@ fn run(
     stop: &AtomicBool,
     ctx: &egui::Context,
 ) -> Result<(), nokhwa::NokhwaError> {
-    let requested = match format {
-        Some(f) => RequestedFormatType::Exact(f),
-        None => RequestedFormatType::AbsoluteHighestResolution,
+    let open = |req| Camera::new(index.clone(), RequestedFormat::new::<RgbAFormat>(req));
+    // A saved format the device no longer offers falls back to its best one.
+    let mut cam = match format.map(|f| open(RequestedFormatType::Exact(f))) {
+        Some(Ok(cam)) => cam,
+        _ => open(RequestedFormatType::AbsoluteHighestResolution)?,
     };
-    let mut cam = Camera::new(index, RequestedFormat::new::<RgbAFormat>(requested))?;
 
     let mut formats = cam.compatible_camera_formats().unwrap_or_default();
     formats.sort_by_key(|f| Reverse((f.width(), f.height(), f.frame_rate(), f.format())));

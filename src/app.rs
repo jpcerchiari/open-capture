@@ -1,0 +1,423 @@
+use std::collections::HashMap;
+
+use eframe::egui::{self, Color32, Key, Rect, Sense, TextureOptions};
+use nokhwa::utils::{CameraFormat, CameraInfo};
+use serde::{Deserialize, Serialize};
+
+use crate::audio::Audio;
+use crate::capture::Capture;
+use crate::devices::{self, Devices, Watcher};
+use crate::formats;
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+enum AudioChoice {
+    /// The input named after the video device, if there is one.
+    #[default]
+    Auto,
+    Off,
+    Device(String),
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct DeviceSettings {
+    format: Option<CameraFormat>,
+    audio: AudioChoice,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// Key of the last video device used, see [`devices::video_key`].
+    device: Option<String>,
+    per_device: HashMap<String, DeviceSettings>,
+    volume: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            device: None,
+            per_device: HashMap::new(),
+            volume: 1.0,
+        }
+    }
+}
+
+pub struct App {
+    ctx: egui::Context,
+    settings: Settings,
+    watcher: Watcher,
+    devices: Devices,
+    /// Key of the video device being shown.
+    current: Option<String>,
+    capture: Option<Capture>,
+    /// Formats of the current device, kept across restarts so the menus don't flicker.
+    formats: Vec<CameraFormat>,
+    texture: Option<egui::TextureHandle>,
+    audio: Option<Audio>,
+    audio_name: Option<String>,
+    audio_error: Option<String>,
+    fullscreen: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext) -> Self {
+        let settings = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
+            .unwrap_or_default();
+        Self {
+            ctx: cc.egui_ctx.clone(),
+            settings,
+            watcher: Watcher::start(cc.egui_ctx.clone()),
+            devices: Devices::default(),
+            current: None,
+            capture: None,
+            formats: Vec::new(),
+            texture: None,
+            audio: None,
+            audio_name: None,
+            audio_error: None,
+            fullscreen: false,
+        }
+    }
+
+    fn info(&self, key: &str) -> Option<&CameraInfo> {
+        self.devices
+            .video
+            .iter()
+            .find(|d| devices::video_key(d) == key)
+    }
+
+    fn device_settings(&mut self) -> &mut DeviceSettings {
+        let key = self.current.clone().unwrap_or_default();
+        self.settings.per_device.entry(key).or_default()
+    }
+
+    /// Reacts to devices being plugged in or out.
+    fn on_devices_changed(&mut self, devices: Devices) {
+        self.devices = devices;
+        if self
+            .current
+            .as_deref()
+            .is_some_and(|k| self.info(k).is_none())
+        {
+            self.close();
+        }
+        if self.current.is_none() {
+            let saved = self
+                .settings
+                .device
+                .clone()
+                .filter(|k| self.info(k).is_some());
+            if let Some(key) = saved.or_else(|| self.devices.video.first().map(devices::video_key))
+            {
+                self.open(key);
+            }
+        }
+        self.sync_audio();
+    }
+
+    fn close(&mut self) {
+        self.capture = None;
+        self.texture = None;
+        self.formats.clear();
+        self.current = None;
+    }
+
+    fn open(&mut self, key: String) {
+        if self.current.as_ref() != Some(&key) {
+            self.formats.clear();
+        }
+        // Drop the old capture first: it joins its thread and frees the device.
+        self.capture = None;
+        self.texture = None;
+        let Some(info) = self.info(&key) else { return };
+        let index = info.index().clone();
+        let format = self.settings.per_device.get(&key).and_then(|d| d.format);
+        self.capture = Some(Capture::start(index, format, self.ctx.clone()));
+        self.settings.device = Some(key.clone());
+        self.current = Some(key);
+        self.sync_audio();
+    }
+
+    fn set_format(&mut self, format: Option<CameraFormat>) {
+        if let (Some(f), Some(key)) = (format, self.current.clone()) {
+            self.device_settings().format = Some(f);
+            self.open(key);
+        }
+    }
+
+    /// Starts, switches or stops audio to match the current device's audio choice.
+    fn sync_audio(&mut self) {
+        let video_name = self
+            .current
+            .as_deref()
+            .and_then(|k| self.info(k))
+            .map(|i| i.human_name());
+        let wanted = match video_name {
+            None => None,
+            Some(name) => match self.device_settings().audio.clone() {
+                AudioChoice::Off => None,
+                AudioChoice::Auto => devices::matching_audio(&name, &self.devices.audio).cloned(),
+                AudioChoice::Device(d) => self.devices.audio.contains(&d).then_some(d),
+            },
+        };
+        if wanted == self.audio_name {
+            return;
+        }
+        self.audio = None;
+        self.audio_error = None;
+        if let Some(name) = &wanted {
+            match Audio::start(name, self.settings.volume) {
+                Ok(a) => self.audio = Some(a),
+                Err(e) => self.audio_error = Some(format!("Audio: {e}")),
+            }
+        }
+        self.audio_name = wanted;
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        self.fullscreen = on;
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    fn device_label(&self, info: &CameraInfo) -> String {
+        let name = info.human_name();
+        let twins: Vec<_> = self
+            .devices
+            .video
+            .iter()
+            .filter(|d| d.human_name() == name)
+            .collect();
+        match twins.iter().position(|d| *d == info) {
+            Some(n) if twins.len() > 1 => format!("{name} #{}", n + 1),
+            _ => name,
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, active: Option<CameraFormat>, error: Option<String>) {
+        ui.horizontal_wrapped(|ui| {
+            let mut picked_device = None;
+            let current_label = self
+                .current
+                .as_deref()
+                .and_then(|k| self.info(k))
+                .map(|i| self.device_label(i))
+                .unwrap_or_else(|| "No device".into());
+            egui::ComboBox::from_label("Device")
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    for d in &self.devices.video {
+                        let key = devices::video_key(d);
+                        if ui
+                            .selectable_label(
+                                Some(&key) == self.current.as_ref(),
+                                self.device_label(d),
+                            )
+                            .clicked()
+                        {
+                            picked_device = Some(key);
+                        }
+                    }
+                });
+            if let Some(key) = picked_device.filter(|k| Some(k) != self.current.as_ref()) {
+                self.open(key);
+            }
+
+            let mut picked = None;
+            let res_label = |r: nokhwa::utils::Resolution| format!("{}x{}", r.width(), r.height());
+            egui::ComboBox::from_label("Resolution")
+                .selected_text(
+                    active
+                        .map(|f| res_label(f.resolution()))
+                        .unwrap_or_default(),
+                )
+                .show_ui(ui, |ui| {
+                    for r in formats::resolutions(&self.formats) {
+                        let selected = active.map(|f| f.resolution()) == Some(r);
+                        if ui.selectable_label(selected, res_label(r)).clicked() {
+                            let fps = active.map_or(0, |f| f.frame_rate());
+                            picked = formats::pick(&self.formats, r, fps);
+                        }
+                    }
+                });
+            egui::ComboBox::from_label("FPS")
+                .selected_text(
+                    active
+                        .map(|f| f.frame_rate().to_string())
+                        .unwrap_or_default(),
+                )
+                .show_ui(ui, |ui| {
+                    let Some(active) = active else { return };
+                    for (fps, available) in formats::frame_rates(&self.formats, active.resolution())
+                    {
+                        let button =
+                            egui::Button::selectable(fps == active.frame_rate(), fps.to_string());
+                        if ui
+                            .add_enabled(available, button)
+                            .on_disabled_hover_text("Not supported at this resolution")
+                            .clicked()
+                        {
+                            picked = formats::pick(&self.formats, active.resolution(), fps);
+                        }
+                    }
+                });
+            if picked.is_some() && picked != active {
+                self.set_format(picked);
+            }
+
+            let choice = self.device_settings().audio.clone();
+            let mut new_choice = None;
+            let auto_label = match (&choice, &self.audio_name) {
+                (AudioChoice::Auto, Some(n)) => format!("Auto ({n})"),
+                _ => "Auto".into(),
+            };
+            let label = match &choice {
+                AudioChoice::Auto => auto_label.clone(),
+                AudioChoice::Off => "Off".into(),
+                AudioChoice::Device(d) => d.clone(),
+            };
+            egui::ComboBox::from_label("Audio")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    let mut options = vec![
+                        (AudioChoice::Auto, auto_label),
+                        (AudioChoice::Off, "Off".into()),
+                    ];
+                    options.extend(
+                        self.devices
+                            .audio
+                            .iter()
+                            .map(|a| (AudioChoice::Device(a.clone()), a.clone())),
+                    );
+                    for (option, text) in options {
+                        if ui.selectable_label(option == choice, text).clicked() {
+                            new_choice = Some(option);
+                        }
+                    }
+                });
+            if let Some(c) = new_choice.filter(|c| *c != choice) {
+                self.device_settings().audio = c;
+                self.sync_audio();
+            }
+            if ui
+                .add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text("Volume"))
+                .changed()
+                && let Some(a) = &self.audio
+            {
+                a.set_volume(self.settings.volume);
+            }
+
+            if ui.button("Fullscreen (F11)").clicked() {
+                self.set_fullscreen(true);
+            }
+            for e in [error, self.audio_error.clone()].into_iter().flatten() {
+                ui.colored_label(Color32::LIGHT_RED, e);
+            }
+        });
+    }
+}
+
+/// Largest rect with the video's aspect ratio that fits inside `area`, centered.
+fn fit(video: egui::Vec2, area: Rect) -> Rect {
+    let scale = (area.width() / video.x).min(area.height() / video.y);
+    Rect::from_center_size(area.center(), video * scale)
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some(d) = self.watcher.take() {
+            self.on_devices_changed(d);
+        }
+
+        let (f11, esc) = ui.input(|i| (i.key_pressed(Key::F11), i.key_pressed(Key::Escape)));
+        if f11 {
+            self.set_fullscreen(!self.fullscreen);
+        } else if esc && self.fullscreen {
+            self.set_fullscreen(false);
+        }
+
+        let (mut active, mut error) = (None, self.devices.error.clone());
+        if let Some(cap) = &self.capture {
+            let mut s = cap.state.lock().unwrap();
+            if let Some(f) = s.frame.take() {
+                let img = egui::ColorImage::from_rgba_unmultiplied(f.size, &f.rgba);
+                match &mut self.texture {
+                    Some(t) => t.set(img, TextureOptions::LINEAR),
+                    None => {
+                        self.texture =
+                            Some(ui.ctx().load_texture("video", img, TextureOptions::LINEAR))
+                    }
+                }
+            }
+            if !s.formats.is_empty() {
+                self.formats = std::mem::take(&mut s.formats);
+            }
+            active = s.active;
+            error = s.error.clone().or(error);
+        }
+
+        if !self.fullscreen {
+            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui, active, error));
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .show(ui, |ui| {
+                let area = ui.max_rect();
+                match &self.texture {
+                    Some(tex) => {
+                        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                        ui.painter().image(
+                            tex.id(),
+                            fit(tex.resolution_vec2(), area),
+                            uv,
+                            Color32::WHITE,
+                        );
+                    }
+                    None => {
+                        let msg = if self.devices.video.is_empty() {
+                            "No capture device found"
+                        } else {
+                            "Waiting for video…"
+                        };
+                        let font = egui::FontId::proportional(20.0);
+                        ui.painter().text(
+                            area.center(),
+                            egui::Align2::CENTER_CENTER,
+                            msg,
+                            font,
+                            Color32::GRAY,
+                        );
+                    }
+                }
+                if ui
+                    .interact(area, ui.scope_id().with("video"), Sense::click())
+                    .double_clicked()
+                {
+                    self.set_fullscreen(!self.fullscreen);
+                }
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_keeps_aspect_and_centers() {
+        let area = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 1000.0));
+        let r = fit(egui::vec2(1920.0, 1080.0), area);
+        assert_eq!(r.width(), 1000.0);
+        assert!((r.height() - 562.5).abs() < 0.01);
+        assert_eq!(r.center(), area.center());
+    }
+}
