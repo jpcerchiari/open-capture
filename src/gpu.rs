@@ -1,5 +1,6 @@
 //! Uploads captured frames to the GPU and converts YUV to RGB there, into a texture egui can draw,
-//! optionally upscaled to the on-screen size with AMD FSR 1.
+//! optionally with a generated in-between frame (see `interp`) and upscaled to the on-screen
+//! size with AMD FSR 1.
 
 use eframe::egui;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use eframe::egui::mutex::RwLock;
 use eframe::egui_wgpu::{self, wgpu};
 
 use crate::capture::{Frame, Pixels};
+use crate::interp::Interpolator;
 
 pub struct Converter {
     device: wgpu::Device,
@@ -25,13 +27,33 @@ pub struct Converter {
     fsr_params: wgpu::Buffer,
     upscale: Option<Upscale>,
     upscaled_id: Option<egui::TextureId>,
+    interpolator: Interpolator,
+    mid_id: Option<egui::TextureId>,
+}
+
+/// What [`Converter::show`] put on screen.
+pub struct Shown {
+    pub texture: egui::TextureId,
+    /// A generated frame is showing: show the real one with [`Converter::show_real`] half a
+    /// frame interval later.
+    pub real_pending: bool,
+}
+
+/// Which converted image to show or upscale.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Source {
+    /// The latest captured frame.
+    Real = 0,
+    /// The generated frame between the previous and the latest one.
+    Mid = 1,
 }
 
 /// FSR resources for one input and output size.
 struct Upscale {
     from: [u32; 2],
     to: [u32; 2],
-    easu_group: wgpu::BindGroup,
+    /// Indexed by [`Source`].
+    easu_groups: [wgpu::BindGroup; 2],
     easu_out: wgpu::Texture,
     rcas_group: wgpu::BindGroup,
     output: wgpu::Texture,
@@ -66,21 +88,24 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// A pipeline drawing one fullscreen triangle into an Rgba8Unorm target.
-fn fullscreen_pipeline(
+/// A pipeline drawing one fullscreen triangle into an Rgba8Unorm target. Without `layout`,
+/// it is derived from the shader.
+pub(crate) fn fullscreen_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
     fragment: &str,
-    layout: &wgpu::BindGroupLayout,
+    layout: Option<&wgpu::BindGroupLayout>,
 ) -> wgpu::RenderPipeline {
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(fragment),
-        bind_group_layouts: &[Some(layout)],
-        ..Default::default()
+    let pipeline_layout = layout.map(|layout| {
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(fragment),
+            bind_group_layouts: &[Some(layout)],
+            ..Default::default()
+        })
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment),
-        layout: Some(&pipeline_layout),
+        layout: pipeline_layout.as_ref(),
         vertex: wgpu::VertexState {
             module,
             entry_point: Some("vs"),
@@ -101,7 +126,7 @@ fn fullscreen_pipeline(
     })
 }
 
-fn draw(
+pub(crate) fn draw(
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::RenderPipeline,
     group: &wgpu::BindGroup,
@@ -176,6 +201,11 @@ struct Target {
     planes: [wgpu::Texture; 2],
     bind_group: wgpu::BindGroup,
     output: wgpu::Texture,
+    /// The previous captured frame, kept for frame generation.
+    prev: wgpu::Texture,
+    /// `prev` holds a frame of this size and layout.
+    has_prev: bool,
+    mid: wgpu::Texture,
 }
 
 /// A plane to upload: its texture format, size in texels, bytes per row and byte range.
@@ -260,14 +290,15 @@ impl Converter {
             label: Some("convert"),
             entries: &[texture_entry(0), texture_entry(1), uniform_entry(2)],
         });
-        let pipeline = fullscreen_pipeline(&device, &module, "fs", &layout);
+        let pipeline = fullscreen_pipeline(&device, &module, "fs", Some(&layout));
         let fsr = device.create_shader_module(wgpu::include_wgsl!("fsr.wgsl"));
         let fsr_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fsr"),
             entries: &[texture_entry(0), uniform_entry(1)],
         });
-        let easu = fullscreen_pipeline(&device, &fsr, "easu", &fsr_layout);
-        let rcas = fullscreen_pipeline(&device, &fsr, "rcas", &fsr_layout);
+        let easu = fullscreen_pipeline(&device, &fsr, "easu", Some(&fsr_layout));
+        let rcas = fullscreen_pipeline(&device, &fsr, "rcas", Some(&fsr_layout));
+        let interpolator = Interpolator::new(&device);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("convert params"),
             size: 16,
@@ -295,28 +326,75 @@ impl Converter {
             fsr_params,
             upscale: None,
             upscaled_id: None,
+            interpolator,
+            mid_id: None,
         }
     }
 
-    /// Converts `frame` on the GPU and returns the egui texture that now shows it. With
-    /// `upscale_to` (the on-screen size in physical pixels) larger than the frame, it is
-    /// upscaled to exactly that size with FSR 1.
-    pub fn show(&mut self, frame: &Frame, upscale_to: Option<[u32; 2]>) -> egui::TextureId {
+    /// Converts `frame` on the GPU and shows it. With `upscale_to` (the on-screen size in
+    /// physical pixels) larger than the frame, it is upscaled to exactly that size with FSR 1.
+    /// With `generate`, what shows first is a frame generated between the previous one and
+    /// this one; this one is then due half a frame interval later.
+    pub fn show(&mut self, frame: &Frame, upscale_to: Option<[u32; 2]>, generate: bool) -> Shown {
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.convert(frame, &mut encoder);
-        let upscale_to = upscale_to.filter(|to| to[0] > frame.size[0] && to[1] > frame.size[1]);
-        let id = match upscale_to {
-            Some(to) => {
-                self.upscale(to, &mut encoder);
-                self.upscaled_id
-            }
-            None => self.texture_id,
-        };
+        let source = self.render(frame, upscale_to, generate, &mut encoder);
         self.queue.submit([encoder.finish()]);
+        Shown {
+            texture: self.texture_of(source, upscale_to),
+            real_pending: source == Source::Mid,
+        }
+    }
+
+    /// Shows the latest captured frame, after [`Shown::real_pending`].
+    pub fn show_real(&mut self, upscale_to: Option<[u32; 2]>) -> egui::TextureId {
+        if let Some(to) = self.upscale_size(upscale_to) {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            self.upscale(to, Source::Real, &mut encoder);
+            self.queue.submit([encoder.finish()]);
+        }
+        self.texture_of(Source::Real, upscale_to)
+    }
+
+    /// `upscale_to` if it is larger than the frame, so worth upscaling to.
+    fn upscale_size(&self, upscale_to: Option<[u32; 2]>) -> Option<[u32; 2]> {
+        let [w, h] = self.target.as_ref()?.size;
+        upscale_to.filter(|to| to[0] > w && to[1] > h)
+    }
+
+    fn texture_of(&self, source: Source, upscale_to: Option<[u32; 2]>) -> egui::TextureId {
+        let id = match (self.upscale_size(upscale_to), source) {
+            (Some(_), _) => self.upscaled_id,
+            (None, Source::Real) => self.texture_id,
+            (None, Source::Mid) => self.mid_id,
+        };
         id.expect("registered when built")
     }
 
-    fn upscale(&mut self, to: [u32; 2], encoder: &mut wgpu::CommandEncoder) {
+    /// Records every pass for `frame` and returns which image ends up to be shown.
+    fn render(
+        &mut self,
+        frame: &Frame,
+        upscale_to: Option<[u32; 2]>,
+        generate: bool,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Source {
+        self.convert(frame, generate, encoder);
+        let target = self.target.as_ref().expect("converted");
+        let source = if generate && target.has_prev {
+            let t = target;
+            self.interpolator
+                .run(&self.device, encoder, &t.prev, &t.output, &t.mid);
+            Source::Mid
+        } else {
+            Source::Real
+        };
+        if let Some(to) = self.upscale_size(upscale_to) {
+            self.upscale(to, source, encoder);
+        }
+        source
+    }
+
+    fn upscale(&mut self, to: [u32; 2], source: Source, encoder: &mut wgpu::CommandEncoder) {
         let from = self.target.as_ref().expect("converted first").size;
         if self
             .upscale
@@ -328,7 +406,7 @@ impl Converter {
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
             self.queue.write_buffer(&self.fsr_params, 0, &params);
-            let source = &self.target.as_ref().expect("converted first").output;
+            let target = self.target.as_ref().expect("converted first");
             let easu_out = create_texture(
                 &self.device,
                 wgpu::TextureFormat::Rgba8Unorm,
@@ -359,30 +437,44 @@ impl Converter {
                     ],
                 })
             };
-            let (easu_group, rcas_group) = (group(source), group(&easu_out));
+            let easu_groups = [group(&target.output), group(&target.mid)];
+            let rcas_group = group(&easu_out);
             register(&self.renderer, &self.device, &output, &mut self.upscaled_id);
             self.upscale = Some(Upscale {
                 from,
                 to,
-                easu_group,
+                easu_groups,
                 easu_out,
                 rcas_group,
                 output,
             });
         }
         let u = self.upscale.as_ref().expect("built above");
-        draw(encoder, &self.easu, &u.easu_group, &u.easu_out);
+        draw(
+            encoder,
+            &self.easu,
+            &u.easu_groups[source as usize],
+            &u.easu_out,
+        );
         draw(encoder, &self.rcas, &u.rcas_group, &u.output);
     }
 
-    fn convert(&mut self, frame: &Frame, encoder: &mut wgpu::CommandEncoder) {
+    /// Converts `frame` into the target's output; with `keep_prev`, the frame there before
+    /// is copied to `prev` first.
+    fn convert(&mut self, frame: &Frame, keep_prev: bool, encoder: &mut wgpu::CommandEncoder) {
         let (mode, planes) = layout_of(frame);
-        if self
-            .target
-            .as_ref()
-            .is_none_or(|t| t.size != frame.size || t.mode != mode)
-        {
-            self.rebuild(frame.size, mode, &planes);
+        match &mut self.target {
+            Some(t) if t.size == frame.size && t.mode == mode => {
+                if keep_prev {
+                    encoder.copy_texture_to_texture(
+                        t.output.as_image_copy(),
+                        t.prev.as_image_copy(),
+                        t.output.size(),
+                    );
+                }
+                t.has_prev = keep_prev;
+            }
+            _ => self.rebuild(frame.size, mode, &planes),
         }
         let target = self.target.as_ref().expect("built above");
         let bytes = match &frame.pixels {
@@ -418,6 +510,12 @@ impl Converter {
             texture(planes[1].format, planes[1].size, input),
         ];
         let output = texture(wgpu::TextureFormat::Rgba8Unorm, size, OUTPUT_USAGE);
+        let prev = texture(
+            wgpu::TextureFormat::Rgba8Unorm,
+            size,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let mid = texture(wgpu::TextureFormat::Rgba8Unorm, size, OUTPUT_USAGE);
 
         // SD sources use BT.601 colors, HD ones BT.709.
         let bt709 = u32::from(size[1] >= 720);
@@ -451,14 +549,19 @@ impl Converter {
         });
 
         register(&self.renderer, &self.device, &output, &mut self.texture_id);
-        // The FSR stage reads the old output texture.
+        register(&self.renderer, &self.device, &mid, &mut self.mid_id);
+        // The FSR and frame generation passes read the old textures.
         self.upscale = None;
+        self.interpolator.reset();
         self.target = Some(Target {
             size,
             mode,
             planes,
             bind_group,
             output,
+            prev,
+            has_prev: false,
+            mid,
         });
     }
 }
@@ -467,24 +570,31 @@ impl Converter {
 mod tests {
     use super::*;
 
-    /// Runs the real shaders on a headless GPU and reads the result back, upscaled with FSR
-    /// to `upscale_to` if given. Skipped when the machine has no GPU adapter (most CI runners).
-    fn convert_on_gpu(frame: Frame, upscale_to: Option<[u32; 2]>) -> Option<Vec<[u8; 4]>> {
+    /// A headless GPU, or `None` when the machine has none (most CI runners): tests skip then.
+    fn gpu() -> Option<Converter> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).ok()?;
-        let mut conv = Converter::new(device.clone(), queue.clone(), None);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        conv.convert(&frame, &mut encoder);
-        if let Some(to) = upscale_to {
-            conv.upscale(to, &mut encoder);
-        }
-        queue.submit([encoder.finish()]);
+        Some(Converter::new(device, queue, None))
+    }
+
+    /// Runs the real shaders and reads the result back, upscaled with FSR to `upscale_to` if
+    /// given.
+    fn convert_on_gpu(frame: Frame, upscale_to: Option<[u32; 2]>) -> Option<Vec<[u8; 4]>> {
+        let mut conv = gpu()?;
+        let mut encoder = conv.device.create_command_encoder(&Default::default());
+        conv.render(&frame, upscale_to, false, &mut encoder);
+        conv.queue.submit([encoder.finish()]);
         let texture = match &conv.upscale {
             Some(u) => &u.output,
             None => &conv.target.as_ref()?.output,
         };
+        Some(read(&conv, texture))
+    }
+
+    fn read(conv: &Converter, texture: &wgpu::Texture) -> Vec<[u8; 4]> {
+        let (device, queue) = (&conv.device, &conv.queue);
         let [w, h] = [texture.width(), texture.height()];
 
         let row = (4 * w).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -517,15 +627,13 @@ mod tests {
             .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let data = buffer.slice(..).get_mapped_range().unwrap();
-        Some(
-            (0..h)
-                .flat_map(|y| (0..w).map(move |x| (y, x)))
-                .map(|(y, x)| {
-                    let i = (y * row + x * 4) as usize;
-                    [data[i], data[i + 1], data[i + 2], data[i + 3]]
-                })
-                .collect(),
-        )
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| (y, x)))
+            .map(|(y, x)| {
+                let i = (y * row + x * 4) as usize;
+                [data[i], data[i + 1], data[i + 2], data[i + 3]]
+            })
+            .collect()
     }
 
     fn close(a: [u8; 4], b: [u8; 3]) -> bool {
@@ -601,5 +709,53 @@ mod tests {
             // At the edge, values stay between the two colours.
             assert!(row.iter().all(|p| p[0] >= 252 && p[3] == 255), "{row:?}");
         }
+    }
+
+    #[test]
+    fn generated_frame_lands_halfway() {
+        // Grey noise moving by (8, 4) px between frames: the middle frame is it moved by (4, 2).
+        fn noise(x: i32, y: i32) -> u8 {
+            let h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+            ((h ^ (h >> 13)).wrapping_mul(1_274_126_177) >> 24) as u8
+        }
+        let (w, h) = (320, 192);
+        let image = |dx: i32, dy: i32| -> Vec<u8> {
+            (0..h)
+                .flat_map(|y| (0..w).map(move |x| noise(x - dx, y - dy)))
+                .flat_map(|v| [v, v, v, 255])
+                .collect()
+        };
+        let frame = |dx, dy| Frame {
+            size: [w as u32, h as u32],
+            pixels: Pixels::Rgba(image(dx, dy)),
+            no_signal: false,
+        };
+        let Some(mut conv) = gpu() else {
+            return eprintln!("no GPU adapter, skipped");
+        };
+        let mut sources = vec![];
+        for f in [frame(0, 0), frame(8, 4)] {
+            let mut encoder = conv.device.create_command_encoder(&Default::default());
+            sources.push(conv.render(&f, None, true, &mut encoder));
+            conv.queue.submit([encoder.finish()]);
+        }
+        assert_eq!(sources, [Source::Real, Source::Mid]);
+        let mid = read(&conv, &conv.target.as_ref().unwrap().mid);
+
+        let (want, a, b) = (image(4, 2), image(0, 0), image(8, 4));
+        let mean_error = |got: &dyn Fn(usize) -> f32| {
+            let interior: Vec<usize> = (16..h as usize - 16)
+                .flat_map(|y| (16..w as usize - 16).map(move |x| y * w as usize + x))
+                .collect();
+            let sum: f32 = interior
+                .iter()
+                .map(|&i| (got(i) - want[i * 4] as f32).abs())
+                .sum();
+            sum / interior.len() as f32
+        };
+        let generated = mean_error(&|i| mid[i][0] as f32);
+        let blended = mean_error(&|i| (a[i * 4] as f32 + b[i * 4] as f32) / 2.0);
+        assert!(generated < 2.0, "generated frame off by {generated}");
+        assert!(blended > 20.0, "blending alone should not pass: {blended}");
     }
 }

@@ -40,6 +40,8 @@ struct Settings {
     volume: f32,
     /// Upscale with AMD FSR 1 when the video is shown larger than captured.
     fsr: bool,
+    /// Show a generated frame between each two captured ones, see [`crate::interp`].
+    frame_gen: bool,
 }
 
 impl Default for Settings {
@@ -49,7 +51,30 @@ impl Default for Settings {
             per_device: HashMap::new(),
             volume: 1.0,
             fsr: true,
+            frame_gen: false,
         }
+    }
+}
+
+/// Wakes the UI at a precise moment. egui's own timed repaints can be late by a whole OS timer
+/// tick (up to 15.6 ms on Windows), more than the 8 ms between a generated and a real frame.
+struct Pacer(std::sync::mpsc::Sender<Instant>);
+
+impl Pacer {
+    fn start(ctx: egui::Context) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Instant>();
+        // Ends when the app, holding the sender, is dropped.
+        std::thread::spawn(move || {
+            while let Ok(at) = rx.recv() {
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                ctx.request_repaint();
+            }
+        });
+        Self(tx)
+    }
+
+    fn wake_at(&self, at: Instant) {
+        let _ = self.0.send(at);
     }
 }
 
@@ -70,6 +95,9 @@ pub struct App {
     video_px: Option<[u32; 2]>,
     /// Since when frames have looked like no signal, see [`crate::capture::Frame::no_signal`].
     no_signal_since: Option<Instant>,
+    /// When the captured frame behind a generated one is due on screen.
+    real_due: Option<Instant>,
+    pacer: Pacer,
     audio: Option<Audio>,
     audio_name: Option<String>,
     audio_error: Option<String>,
@@ -98,6 +126,8 @@ impl App {
             video: None,
             video_px: None,
             no_signal_since: None,
+            real_due: None,
+            pacer: Pacer::start(cc.egui_ctx.clone()),
             audio: None,
             audio_name: None,
             audio_error: None,
@@ -346,6 +376,11 @@ impl App {
 
             ui.checkbox(&mut self.settings.fsr, "FSR")
                 .on_hover_text("Sharper upscaling (AMD FSR 1) when the video is shown larger than captured, e.g. 720p on a 1080p screen");
+            ui.checkbox(&mut self.settings.frame_gen, "Frame gen").on_hover_text(
+                "Doubles the frame rate with a generated frame between each two captured ones, \
+                 like Lossless Scaling. Smoother, but every frame shows half a frame later \
+                 (about 8 ms at 60 fps) and fast motion can show artifacts.",
+            );
             if ui.button("Fullscreen (F11)").clicked() {
                 self.set_fullscreen(true);
             }
@@ -399,13 +434,30 @@ impl eframe::App for App {
         }
 
         // Uploaded after the lock is released, so the capture thread never waits on the GPU.
+        let upscale_to = self.video_px.filter(|_| self.settings.fsr);
         if let Some(f) = frame {
-            let upscale_to = self.video_px.filter(|_| self.settings.fsr);
-            let id = self.converter.show(&f, upscale_to);
-            self.video = Some((id, egui::vec2(f.size[0] as f32, f.size[1] as f32)));
+            let shown = self.converter.show(&f, upscale_to, self.settings.frame_gen);
+            self.video = Some((
+                shown.texture,
+                egui::vec2(f.size[0] as f32, f.size[1] as f32),
+            ));
+            // The real frame goes up halfway to the next one.
+            self.real_due = shown.real_pending.then(|| {
+                let fps = active.map_or(60, |a| a.frame_rate()).max(1);
+                let at = Instant::now() + Duration::from_secs(1) / fps / 2;
+                self.pacer.wake_at(at);
+                at
+            });
             self.no_signal_since = f
                 .no_signal
                 .then(|| self.no_signal_since.unwrap_or_else(Instant::now));
+        } else if let Some(at) = self.real_due
+            && Instant::now() + Duration::from_millis(1) >= at
+        {
+            if let Some((texture, _)) = &mut self.video {
+                *texture = self.converter.show_real(upscale_to);
+            }
+            self.real_due = None;
         }
 
         if !self.fullscreen {
@@ -441,10 +493,8 @@ impl eframe::App for App {
                     let font = egui::FontId::proportional(20.0);
                     ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, msg, font, Color32::GRAY);
                 }
-                if ui
-                    .interact(area, ui.scope_id().with("video"), Sense::click())
-                    .double_clicked()
-                {
+                let video = ui.interact(area, ui.scope_id().with("video"), Sense::click());
+                if video.double_clicked() {
                     self.set_fullscreen(!self.fullscreen);
                 }
             });
