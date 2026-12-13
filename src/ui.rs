@@ -1,5 +1,5 @@
 //! Look and feel, in the manner of a game console's system UI: heavy type over the picture,
-//! button prompts instead of icons, one accent colour. Every colour and font comes from here.
+//! button prompts for actions, line icons only where they help find something, one accent colour. Every colour and font comes from here.
 
 use std::sync::Arc;
 
@@ -149,4 +149,132 @@ pub fn text(
     color: Color32,
 ) -> Rect {
     painter.text(pos, align, text, font, color)
+}
+
+/// Line icons, drawn rather than taken from a font so they share one stroke and look the same
+/// on every system.
+#[derive(Clone, Copy)]
+pub enum Icon {
+    /// No signal.
+    Tv,
+    /// No capture card, and the Source section.
+    Gamepad,
+    Hourglass,
+    Speaker,
+    Muted,
+    Monitor,
+    Camera,
+    Info,
+    Check,
+    Warning,
+}
+
+/// Draws `icon` at `center`, `size` points across, on a 24-unit grid with a 2-unit stroke.
+pub fn icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
+    let k = size / 24.0;
+    let p = |x: f32, y: f32| center + vec2(x - 12.0, y - 12.0) * k;
+    let stroke = Stroke::new(2.0 * k, color);
+    let line = |points: &[(f32, f32)]| {
+        let points: Vec<Pos2> = points.iter().map(|&(x, y)| p(x, y)).collect();
+        // Round caps and joins, which egui's paths lack.
+        for &q in &points {
+            painter.circle_filled(q, k, color);
+        }
+        painter.add(egui::Shape::line(points, stroke));
+    };
+    let closed = |points: &[(f32, f32)]| {
+        let mut points = points.to_vec();
+        points.push(points[0]);
+        line(&points);
+    };
+    let frame = |x0: f32, y0: f32, x1: f32, y1: f32, r: f32| {
+        let rect = Rect::from_min_max(p(x0, y0), p(x1, y1));
+        painter.rect_stroke(rect, r * k, stroke, egui::StrokeKind::Middle);
+    };
+    let ring = |x: f32, y: f32, r: f32| painter.circle_stroke(p(x, y), r * k, stroke);
+    let dot = |x: f32, y: f32| painter.circle_filled(p(x, y), 1.4 * k, color);
+    let arc = |r: f32| {
+        let points: Vec<(f32, f32)> = (0..=8)
+            .map(|i| {
+                let a = (-45.0 + i as f32 * 11.25_f32).to_radians();
+                (11.0 + r * a.cos(), 12.0 + r * a.sin())
+            })
+            .collect();
+        line(&points);
+    };
+    let speaker = || {
+        closed(&[
+            (11.0, 5.0),
+            (6.0, 9.0),
+            (2.0, 9.0),
+            (2.0, 15.0),
+            (6.0, 15.0),
+            (11.0, 19.0),
+        ])
+    };
+    match icon {
+        Icon::Tv => {
+            frame(2.0, 7.0, 22.0, 20.0, 2.5);
+            line(&[(7.0, 2.0), (12.0, 7.0), (17.0, 2.0)]);
+        }
+        Icon::Gamepad => {
+            frame(2.0, 6.0, 22.0, 18.0, 5.0);
+            line(&[(6.0, 12.0), (10.0, 12.0)]);
+            line(&[(8.0, 10.0), (8.0, 14.0)]);
+            dot(15.0, 11.0);
+            dot(18.0, 13.0);
+        }
+        Icon::Hourglass => {
+            line(&[(5.0, 2.0), (19.0, 2.0)]);
+            line(&[(5.0, 22.0), (19.0, 22.0)]);
+            line(&[
+                (7.0, 2.0),
+                (7.0, 6.0),
+                (12.0, 12.0),
+                (7.0, 18.0),
+                (7.0, 22.0),
+            ]);
+            line(&[
+                (17.0, 2.0),
+                (17.0, 6.0),
+                (12.0, 12.0),
+                (17.0, 18.0),
+                (17.0, 22.0),
+            ]);
+        }
+        Icon::Speaker => {
+            speaker();
+            arc(5.0);
+            arc(9.0);
+        }
+        Icon::Muted => {
+            speaker();
+            line(&[(16.0, 9.0), (22.0, 15.0)]);
+            line(&[(22.0, 9.0), (16.0, 15.0)]);
+        }
+        Icon::Monitor => {
+            frame(2.0, 3.0, 22.0, 17.0, 2.0);
+            line(&[(8.0, 21.0), (16.0, 21.0)]);
+            line(&[(12.0, 17.0), (12.0, 21.0)]);
+        }
+        Icon::Camera => {
+            frame(2.0, 6.0, 22.0, 20.0, 2.0);
+            line(&[(8.0, 6.0), (9.5, 3.0), (14.5, 3.0), (16.0, 6.0)]);
+            ring(12.0, 13.0, 3.5);
+        }
+        Icon::Info => {
+            ring(12.0, 12.0, 10.0);
+            line(&[(12.0, 11.0), (12.0, 16.5)]);
+            dot(12.0, 7.5);
+        }
+        Icon::Check => {
+            ring(12.0, 12.0, 10.0);
+            line(&[(8.0, 12.5), (11.0, 15.5), (16.5, 9.0)]);
+        }
+        Icon::Warning => {
+            closed(&[(12.0, 3.0), (22.0, 20.0), (2.0, 20.0)]);
+            line(&[(12.0, 9.0), (12.0, 13.5)]);
+            dot(12.0, 16.5);
+        }
+    }
 }

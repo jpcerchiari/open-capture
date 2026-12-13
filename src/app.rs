@@ -1002,18 +1002,20 @@ impl App {
 
     /// A message when there is no picture to look at, left of centre like a console's.
     fn draw_status(&self, ui: &egui::Ui, area: Rect, video: Option<Rect>, no_signal: bool) {
-        let (title, hint) = if self.devices.video.is_empty() {
+        let (icon, title, hint) = if self.devices.video.is_empty() {
             (
+                ui::Icon::Gamepad,
                 "No capture card",
                 "Plug one in; it shows up here on its own.",
             )
         } else if no_signal {
             (
+                ui::Icon::Tv,
                 "No signal",
                 "The card works but gets no picture. Check that the console is on\nand that its HDMI cable goes into the card's HDMI IN port.",
             )
         } else if video.is_none() {
-            ("Starting the card…", "")
+            (ui::Icon::Hourglass, "Starting the card…", "")
         } else {
             return;
         };
@@ -1030,6 +1032,8 @@ impl App {
             ui::display(46.0),
             ui::INK,
         );
+        let icon_at = egui::pos2(x + 32.0, title.top() - 42.0);
+        ui::icon(painter, icon_at, 64.0, icon, ui::INK_DIM);
         let hint = painter.layout(hint.to_owned(), ui::body(17.0), ui::INK_DIM, 640.0);
         painter.galley(
             egui::pos2(x + 2.0, title.bottom() + 10.0),
@@ -1215,6 +1219,14 @@ impl App {
             ui::strong(17.0),
             ui::INK,
         );
+        let speaker = match (&self.audio, self.settings.volume) {
+            (Some(_), v) if v > 0.0 => ui::Icon::Speaker,
+            _ => ui::Icon::Muted,
+        };
+        if self.audio.is_none() {
+            let at = egui::pos2(value.left() - 18.0, y + 11.0);
+            ui::icon(&painter, at, 20.0, speaker, ui::INK_DIM);
+        }
         if self.audio.is_some() {
             let bar = Rect::from_min_size(
                 egui::pos2(value.left() - 14.0 - 120.0, y + 9.0),
@@ -1223,8 +1235,12 @@ impl App {
             painter.rect_filled(bar, 2, ui::INK_FAINT);
             let filled = egui::vec2(bar.width() * self.settings.volume, 4.0);
             painter.rect_filled(Rect::from_min_size(bar.min, filled), 2, ui::INK);
-            let hit =
-                Rect::from_min_max(egui::pos2(bar.left(), y - 6.0), egui::pos2(right, y + 28.0));
+            let icon_at = egui::pos2(bar.left() - 24.0, y + 11.0);
+            ui::icon(&painter, icon_at, 20.0, speaker, ui::INK);
+            let hit = Rect::from_min_max(
+                egui::pos2(icon_at.x - 14.0, y - 6.0),
+                egui::pos2(right, y + 28.0),
+            );
             if ui
                 .interact(hit, ui.scope_id().with("mute"), Sense::click())
                 .clicked()
@@ -1268,7 +1284,7 @@ impl App {
                 painter.layout_no_wrap("Show in folder".into(), ui::strong(14.0), ui::ACCENT)
             });
             let link_size = link.as_ref().map_or(egui::Vec2::ZERO, |l| l.size());
-            let width = title.size().x.max(link_size.x) + 32.0;
+            let width = title.size().x.max(link_size.x) + 32.0 + 30.0;
             let height = 32.0
                 + title.size().y
                 + if link.is_some() {
@@ -1278,7 +1294,14 @@ impl App {
                 };
             let rect = Rect::from_min_size(egui::pos2(right - width, y), egui::vec2(width, height));
             painter.rect_filled(rect, 8, ui::RAISED);
-            let title_at = egui::pos2(rect.left() + 16.0, rect.top() + 16.0);
+            let title_at = egui::pos2(rect.left() + 16.0 + 30.0, rect.top() + 16.0);
+            let icon = if t.error {
+                ui::Icon::Warning
+            } else {
+                ui::Icon::Check
+            };
+            let icon_at = egui::pos2(rect.left() + 16.0 + 10.0, title_at.y + title.size().y / 2.0);
+            ui::icon(&painter, icon_at, 20.0, icon, color);
             let link_at = title_at + egui::vec2(0.0, title.size().y + 4.0);
             painter.galley(title_at, title, color);
             if let Some(link) = link {
@@ -1329,17 +1352,28 @@ impl App {
         // Sections.
         let mut picked_section = None;
         let mut y = top + 92.0;
+        let icons = [
+            ui::Icon::Gamepad,
+            ui::Icon::Speaker,
+            ui::Icon::Monitor,
+            ui::Icon::Camera,
+            ui::Icon::Info,
+        ];
         for (i, name) in SECTIONS.iter().enumerate() {
-            let galley = painter.layout_no_wrap(name.to_string(), ui::display(24.0), ui::INK);
-            let rect = Rect::from_min_size(egui::pos2(column, y), galley.size());
+            let galley =
+                painter.layout_no_wrap(name.to_string(), ui::display(24.0), Color32::PLACEHOLDER);
+            let rect = Rect::from_min_size(egui::pos2(column + 38.0, y), galley.size());
             let id = ui.scope_id().with(("section", i));
-            let response = ui.interact(rect.expand(6.0), id, Sense::click());
+            let hit = rect.with_min_x(column).expand(6.0);
+            let response = ui.interact(hit, id, Sense::click());
             let color = match (i == section, response.hovered()) {
                 (true, _) => ui::INK,
                 (false, true) => ui::INK_DIM,
                 (false, false) => ui::INK_FAINT,
             };
             painter.galley(rect.min, galley, color);
+            let icon_at = egui::pos2(column + 12.0, rect.center().y);
+            ui::icon(&painter, icon_at, 24.0, icons[i], color);
             if i == section {
                 let underline = Rect::from_min_size(
                     egui::pos2(rect.left(), rect.bottom() + 4.0),
