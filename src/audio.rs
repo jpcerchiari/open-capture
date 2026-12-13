@@ -117,11 +117,9 @@ where
                 let i = pos as usize;
                 let have = b.len() / in_ch > i;
                 for (c, s) in frame.iter_mut().enumerate() {
-                    // Extra output channels repeat the last input channel (mono card -> stereo speakers).
-                    let v = if have {
-                        b[i * in_ch + c.min(in_ch - 1)] * vol
-                    } else {
-                        0.0
+                    let v = match source_channel(c, in_ch) {
+                        Some(src) if have => b[i * in_ch + src] * vol,
+                        _ => 0.0,
                     };
                     *s = v.to_sample::<T>();
                 }
@@ -137,4 +135,38 @@ where
         None,
     )
     .map_err(|e| e.to_string())
+}
+
+/// Which input channel feeds output channel `c`. Mono plays on every speaker; otherwise channels
+/// map one to one (front left/right first in every layout) and the rest stay silent, so a
+/// stereo card on 5.1/7.1 output, or headphones with Windows Sonic or Dolby Atmos (which show
+/// up as 7.1), doesn't get its right channel copied into centre, sub and rear speakers.
+/// shortcut: a surround input on stereo output loses its centre and rears, downmix if a card ever
+/// delivers more than 2 channels.
+fn source_channel(c: usize, in_ch: usize) -> Option<usize> {
+    match in_ch {
+        1 => Some(0),
+        _ => (c < in_ch).then_some(c),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_channel;
+
+    #[test]
+    fn maps_channels_without_smearing_stereo() {
+        let map = |in_ch, out_ch| {
+            (0..out_ch)
+                .map(|c| source_channel(c, in_ch))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(map(2, 2), [Some(0), Some(1)]);
+        assert_eq!(map(1, 2), [Some(0), Some(0)]);
+        assert_eq!(
+            map(2, 8),
+            [Some(0), Some(1), None, None, None, None, None, None]
+        );
+        assert_eq!(map(6, 2), [Some(0), Some(1)]);
+    }
 }
