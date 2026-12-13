@@ -2,7 +2,10 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
+
+use crate::record;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample as _, SampleFormat, SizedSample, Stream, StreamConfig};
@@ -19,12 +22,15 @@ const MAX_BUFFER_SECS: f32 = 1.0;
 
 // shortcut: a Mutex in the audio callbacks can glitch under heavy load; switch to a lock-free ring buffer if users hear crackles.
 type Buffer = Arc<Mutex<VecDeque<f32>>>;
+type Tap = Arc<Mutex<Option<mpsc::SyncSender<record::Input>>>>;
 
 pub struct Audio {
     _input: Stream,
     _output: Stream,
     volume: Arc<AtomicU32>,
     delay: Arc<AtomicU32>,
+    tap: Tap,
+    pub format: record::AudioFormat,
 }
 
 impl Audio {
@@ -56,12 +62,13 @@ impl Audio {
             delay: delay.clone(),
         };
 
-        let (b, c) = (buf.clone(), in_cfg.config());
+        let tap = Tap::default();
+        let (b, c, t) = (buf.clone(), in_cfg.config(), tap.clone());
         let in_stream = match in_cfg.sample_format() {
-            SampleFormat::F32 => input_stream::<f32>(&input, c, b, max_len),
-            SampleFormat::I16 => input_stream::<i16>(&input, c, b, max_len),
-            SampleFormat::U16 => input_stream::<u16>(&input, c, b, max_len),
-            SampleFormat::I32 => input_stream::<i32>(&input, c, b, max_len),
+            SampleFormat::F32 => input_stream::<f32>(&input, c, b, max_len, t),
+            SampleFormat::I16 => input_stream::<i16>(&input, c, b, max_len, t),
+            SampleFormat::U16 => input_stream::<u16>(&input, c, b, max_len, t),
+            SampleFormat::I32 => input_stream::<i32>(&input, c, b, max_len, t),
             f => Err(format!("Unsupported input sample format {f}")),
         }?;
         let (v, c) = (vol.clone(), out_cfg.config());
@@ -79,11 +86,21 @@ impl Audio {
             _output: out_stream,
             volume: vol,
             delay,
+            tap,
+            format: record::AudioFormat {
+                rate: in_cfg.sample_rate(),
+                channels: in_cfg.channels(),
+            },
         })
     }
 
     pub fn set_volume(&self, volume: f32) {
         self.volume.store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Sends a copy of the input there, while recording.
+    pub fn set_tap(&self, tap: Option<mpsc::SyncSender<record::Input>>) {
+        *self.tap.lock().unwrap() = tap;
     }
 
     pub fn set_delay(&self, seconds: f32) {
@@ -111,6 +128,7 @@ fn input_stream<T>(
     config: StreamConfig,
     buf: Buffer,
     max_len: usize,
+    tap: Tap,
 ) -> Result<Stream, String>
 where
     T: SizedSample,
@@ -120,6 +138,10 @@ where
     dev.build_input_stream(
         config,
         move |data: &[T], _: &_| {
+            if let Some(tap) = &*tap.lock().unwrap() {
+                let samples = data.iter().map(|&s| s.to_sample::<f32>()).collect();
+                let _ = tap.try_send(record::Input::Audio(Instant::now(), samples));
+            }
             let mut b = buf.lock().unwrap();
             b.extend(data.iter().map(|&s| s.to_sample::<f32>()));
             let excess = (b.len().saturating_sub(max_len).div_ceil(ch) * ch).min(b.len());

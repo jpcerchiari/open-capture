@@ -8,6 +8,7 @@ mod devices;
 mod formats;
 mod gpu;
 mod interp;
+mod record;
 mod snapshot;
 mod ui;
 mod update;

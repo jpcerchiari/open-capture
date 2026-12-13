@@ -1,23 +1,25 @@
 use eframe::egui;
 use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nokhwa::Camera;
 
-use crate::formats;
+use crate::{formats, record};
 use nokhwa::pixel_format::RgbAFormat;
 use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
 
 /// Raw pixels as the device sent them; the GPU converts YUV to RGB.
+#[derive(Clone)]
 pub enum Pixels {
     Nv12(Vec<u8>),
     Yuyv(Vec<u8>),
     Rgba(Vec<u8>),
 }
 
+#[derive(Clone)]
 pub struct Frame {
     pub size: [u32; 2],
     pub pixels: Pixels,
@@ -96,6 +98,8 @@ pub struct State {
     pub formats: Vec<CameraFormat>,
     pub active: Option<CameraFormat>,
     pub error: Option<String>,
+    /// Gets a copy of every frame while recording.
+    pub record: Option<mpsc::SyncSender<record::Input>>,
 }
 
 /// A running capture on its own thread. Dropping it stops the stream and releases the device.
@@ -227,7 +231,13 @@ fn run(
         }
         let handling = Instant::now();
         let frame = Frame::from_buffer(&buf)?;
-        state.lock().unwrap().frame = Some(frame);
+        let mut s = state.lock().unwrap();
+        if let Some(record) = &s.record {
+            // A full queue drops the frame rather than stall the capture.
+            let _ = record.try_send(record::Input::Video(handling, frame.clone()));
+        }
+        s.frame = Some(frame);
+        drop(s);
         ctx.request_repaint();
         catch_up.handled(handling.elapsed());
     }

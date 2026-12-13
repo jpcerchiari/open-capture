@@ -17,6 +17,10 @@ serde = { version = "1.0.230", features = ["derive"] }
 [build-dependencies]
 winresource = "0.1.34"
 
+[target.'cfg(windows)'.dependencies]
+# Already in the tree through nokhwa; Media Foundation records MP4 with the hardware encoder.
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
+
 [dev-dependencies]
 pollster = "1.0.3"
 

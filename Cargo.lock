@@ -2856,6 +2856,7 @@ dependencies = [
  "nokhwa",
  "pollster",
  "serde",
+ "windows",
  "winresource",
 ]
 

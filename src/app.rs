@@ -13,6 +13,7 @@ use crate::capture::Capture;
 use crate::devices::{self, Devices, Watcher};
 use crate::formats;
 use crate::gpu::Converter;
+use crate::record::{self, Recording};
 use crate::snapshot;
 use crate::ui;
 use crate::update;
@@ -140,6 +141,9 @@ pub struct App {
     saving: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     capture_rate: RateMeter,
     display_rate: RateMeter,
+    recording: Option<Recording>,
+    /// A stopped recording whose file is still being finished.
+    finishing: Option<(PathBuf, mpsc::Receiver<Result<(), String>>)>,
     update_check: mpsc::Receiver<String>,
     /// Tag of a newer release, once the check found one.
     update: Option<String>,
@@ -221,6 +225,8 @@ impl App {
             saving: None,
             capture_rate: RateMeter::default(),
             display_rate: RateMeter::default(),
+            recording: None,
+            finishing: None,
             update_check: update::check(cc.egui_ctx.clone()),
             update: None,
         }
@@ -233,6 +239,49 @@ impl App {
             error,
             until: Instant::now() + TOAST_FOR,
         });
+    }
+
+    fn toggle_recording(&mut self, active: Option<CameraFormat>) {
+        if self.recording.is_some() {
+            return self.stop_recording();
+        }
+        let (Some((_, size)), Some(cap)) = (self.video, &self.capture) else {
+            return self.toast("No video to record yet", None, true);
+        };
+        let settings = record::Settings {
+            size: [size.x as u32, size.y as u32],
+            fps: active.map_or(60, |a| a.frame_rate()),
+            full_range: self.full_range(),
+            audio: self.audio.as_ref().map(|a| record::AudioFormat {
+                rate: a.format.rate,
+                channels: a.format.channels,
+            }),
+            audio_delay: Duration::from_secs_f32(self.settings.audio_delay_ms / 1000.0),
+        };
+        match record::start(settings) {
+            Ok(r) => {
+                cap.state.lock().unwrap().record = Some(r.input.clone());
+                if let Some(a) = &self.audio {
+                    a.set_tap(Some(r.input.clone()));
+                }
+                self.recording = Some(r);
+            }
+            Err(e) => self.toast(format!("Can't record: {e}"), None, true),
+        }
+    }
+
+    /// Ends the recording; the file is finished in the background.
+    fn stop_recording(&mut self) {
+        let Some(r) = self.recording.take() else {
+            return;
+        };
+        if let Some(cap) = &self.capture {
+            cap.state.lock().unwrap().record = None;
+        }
+        if let Some(a) = &self.audio {
+            a.set_tap(None);
+        }
+        self.finishing = Some((r.path, r.done));
     }
 
     /// Saves the current frame as a PNG, in the background.
@@ -295,6 +344,8 @@ impl App {
     }
 
     fn open(&mut self, key: String) {
+        // The new stream may differ in size, which one file can't hold.
+        self.stop_recording();
         if self.current.as_ref() != Some(&key) {
             self.formats.clear();
         }
@@ -349,7 +400,12 @@ impl App {
                 self.settings.volume,
                 self.settings.audio_delay_ms / 1000.0,
             ) {
-                Ok(a) => self.audio = Some(a),
+                Ok(a) => {
+                    if let Some(r) = &self.recording {
+                        a.set_tap(Some(r.input.clone()));
+                    }
+                    self.audio = Some(a);
+                }
                 Err(e) => self.audio_error = Some(format!("Audio: {e}")),
             }
         }
@@ -482,7 +538,7 @@ impl App {
     }
 
     /// The floating buttons at the bottom.
-    fn controls(&mut self, ui: &mut egui::Ui) {
+    fn controls(&mut self, ui: &mut egui::Ui, active: Option<CameraFormat>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let has_video = self.video.is_some();
@@ -493,6 +549,21 @@ impl App {
                 .clicked()
             {
                 self.screenshot();
+            }
+            let recording = self.recording.is_some();
+            let (icon, hint) = match recording {
+                true => ("⏹", "Stop recording (F9)"),
+                false => ("⏺", "Record (F9)"),
+            };
+            if ui
+                .add_enabled_ui(has_video || recording, |ui| {
+                    ui::icon_button(ui, icon, recording)
+                })
+                .inner
+                .on_hover_text(hint)
+                .clicked()
+            {
+                self.toggle_recording(active);
             }
             ui.separator();
             let muted = self.settings.volume == 0.0 || self.audio.is_none();
@@ -610,12 +681,17 @@ impl App {
                 );
             });
             ui.add_space(6.0);
-            ui::section(ui, "📷", "Screenshots", |ui| {
-                let dir = snapshot::media_dir("Pictures");
-                ui::caption(ui, &format!("F12 saves the picture as captured, as PNG, to {}", dir.display()));
-                if ui.button("📁  Open folder").clicked() {
-                    let _ = std::fs::create_dir_all(&dir);
-                    snapshot::reveal(&dir.join("."));
+            ui::section(ui, "📷", "Screenshots and recordings", |ui| {
+                for (folder, text) in [
+                    ("Pictures", "F12 saves the picture as captured, as PNG, to"),
+                    ("Videos", "F9 records video and sound as MP4, with the GPU's encoder, to"),
+                ] {
+                    let dir = snapshot::media_dir(folder);
+                    ui::caption(ui, &format!("{text} {}", dir.display()));
+                    if ui.button(format!("📁  Open {folder}")).clicked() {
+                        let _ = std::fs::create_dir_all(&dir);
+                        snapshot::reveal(&dir.join("."));
+                    }
                 }
             });
             ui.add_space(6.0);
@@ -857,6 +933,13 @@ impl eframe::App for App {
         if f12 {
             self.screenshot();
         }
+        if ui.input(|i| i.key_pressed(Key::F9)) {
+            self.toggle_recording(
+                self.capture
+                    .as_ref()
+                    .and_then(|c| c.state.lock().unwrap().active),
+            );
+        }
 
         let (mut active, mut error, mut frame) = (None, self.devices.error.clone(), None);
         if let Some(cap) = &self.capture {
@@ -921,6 +1004,26 @@ impl eframe::App for App {
             match result {
                 Ok(path) => self.toast("Screenshot saved", Some(path), false),
                 Err(e) => self.toast(format!("Screenshot failed: {e}"), None, true),
+            }
+        }
+        // A recording the writer ended by itself, as when the resolution changed.
+        if let Some(Ok(result)) = self.recording.as_ref().map(|r| r.done.try_recv()) {
+            let path = self.recording.as_ref().map(|r| r.path.clone());
+            self.stop_recording();
+            self.finishing = None;
+            match result {
+                Ok(()) => self.toast("Recording saved", path, false),
+                Err(e) => self.toast(format!("Recording stopped: {e}"), None, true),
+            }
+        }
+        if let Some((path, done)) = &self.finishing
+            && let Ok(result) = done.try_recv()
+        {
+            let path = path.clone();
+            self.finishing = None;
+            match result {
+                Ok(()) => self.toast("Recording saved", Some(path), false),
+                Err(e) => self.toast(format!("Recording failed: {e}"), None, true),
             }
         }
         self.toasts.retain(|t| t.until > Instant::now());
@@ -1015,7 +1118,7 @@ impl eframe::App for App {
                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
                 .show(ui.ctx(), |ui| {
                     ui.set_opacity(fade);
-                    ui::surface().show(ui, |ui| self.controls(ui));
+                    ui::surface().show(ui, |ui| self.controls(ui, active));
                 });
             self.controls_rects.push(pill.response.rect);
         }
@@ -1035,6 +1138,20 @@ impl eframe::App for App {
                         });
                 });
             self.controls_rects.push(drawer.response.rect);
+        }
+
+        // Always visible while recording, controls shown or not.
+        if let Some(r) = &self.recording {
+            let secs = r.started.elapsed().as_secs();
+            egui::Area::new(egui::Id::unique("rec"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(area.min + egui::vec2(20.0, 52.0))
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    let text = format!("⏺ REC {:02}:{:02}", secs / 60, secs % 60);
+                    ui::chip(ui, &text, ui::BAD);
+                });
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
 
         // Toasts sit above the controls, always visible while they last.

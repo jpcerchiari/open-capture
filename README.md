@@ -19,6 +19,7 @@ Plug in your capture card, pick it from the list and play — no OBS scene setup
 - Optional frame generation on the GPU that doubles or triples the frame rate (e.g. 60 to 120 or 180 fps), like Lossless Scaling, at the cost of up to a frame of delay
 - Player-style interface: controls float over the video and hide, with the mouse pointer, when the mouse stays still
 - Screenshots with F12, saved as PNG to Pictures/Open Capture
+- Records video and sound to MP4 with F9 (H.264 and AAC through Media Foundation, on the GPU's hardware encoder), saved to Videos/Open Capture; Windows only for now
 - Shows captured and displayed frame rates, and tells when a new version is out
 - Cross-platform: Windows (Media Foundation), Linux (V4L2) and macOS (AVFoundation)
 
