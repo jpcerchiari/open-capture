@@ -14,6 +14,18 @@ Plug in your capture card, pick it from the list and play — no OBS scene setup
 - Fullscreen with letterboxing that keeps the aspect ratio
 - Cross-platform: Windows (Media Foundation), Linux (V4L2) and macOS (AVFoundation)
 
+## Download
+
+Grab the build for your system from the [latest release](https://github.com/jpcerchiari/open-capture/releases/latest):
+
+| System | File |
+| --- | --- |
+| Windows (x86_64) | `open-capture-windows-x86_64.zip` |
+| Linux (x86_64) | `open-capture-linux-x86_64.tar.gz` |
+| macOS (Apple Silicon) | `open-capture-macos-arm64.zip` |
+
+The macOS app is not notarized: the first time, right-click it and choose **Open**.
+
 ## Controls
 
 | Action | Input |
