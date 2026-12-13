@@ -31,6 +31,19 @@ enum AudioChoice {
 struct DeviceSettings {
     format: Option<CameraFormat>,
     audio: AudioChoice,
+    color_range: ColorRange,
+}
+
+/// How the card's YCbCr levels map to black and white.
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+enum ColorRange {
+    /// Limited until a frame reveals full range, see [`crate::capture::Frame::full_range`].
+    #[default]
+    Auto,
+    /// 16-235, the HDMI video default.
+    Limited,
+    /// 0-255.
+    Full,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,6 +110,8 @@ pub struct App {
     video_px: Option<[u32; 2]>,
     /// Since when frames have looked like no signal, see [`crate::capture::Frame::no_signal`].
     no_signal_since: Option<Instant>,
+    /// A frame of the current capture had full-range levels.
+    full_range_seen: bool,
     /// When the captured frame behind a generated one is due on screen.
     real_due: Option<Instant>,
     pacer: Pacer,
@@ -129,6 +144,7 @@ impl App {
             video_px: None,
             no_signal_since: None,
             real_due: None,
+            full_range_seen: false,
             pacer: Pacer::start(cc.egui_ctx.clone()),
             audio: None,
             audio_name: None,
@@ -177,6 +193,7 @@ impl App {
         self.capture = None;
         self.video = None;
         self.no_signal_since = None;
+        self.full_range_seen = false;
         self.formats.clear();
         self.current = None;
     }
@@ -189,6 +206,7 @@ impl App {
         self.capture = None;
         self.video = None;
         self.no_signal_since = None;
+        self.full_range_seen = false;
         let Some(info) = self.info(&key) else { return };
         let index = info.index().clone();
         let format = self.settings.per_device.get(&key).and_then(|d| d.format);
@@ -376,6 +394,24 @@ impl App {
                 a.set_volume(self.settings.volume);
             }
 
+            let range = self.device_settings().color_range;
+            let auto = if self.full_range_seen { "Auto (full)" } else { "Auto (limited)" };
+            let label = |r| match r {
+                ColorRange::Auto => auto,
+                ColorRange::Limited => "Limited",
+                ColorRange::Full => "Full",
+            };
+            egui::ComboBox::from_label("Colors")
+                .selected_text(label(range))
+                .show_ui(ui, |ui| {
+                    for r in [ColorRange::Auto, ColorRange::Limited, ColorRange::Full] {
+                        if ui.selectable_label(range == r, label(r)).clicked() {
+                            self.device_settings().color_range = r;
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Black and white levels. Washed-out or crushed colors? Try the other range.");
             ui.checkbox(&mut self.settings.fsr, "FSR")
                 .on_hover_text("Sharper upscaling (AMD FSR 1) when the video is shown larger than captured, e.g. 720p on a 1080p screen");
             ui.checkbox(&mut self.settings.frame_gen, "Frame gen").on_hover_text(
@@ -438,6 +474,13 @@ impl eframe::App for App {
         // Uploaded after the lock is released, so the capture thread never waits on the GPU.
         let upscale_to = self.video_px.filter(|_| self.settings.fsr);
         if let Some(f) = frame {
+            self.full_range_seen |= f.full_range;
+            let full = match self.device_settings().color_range {
+                ColorRange::Auto => self.full_range_seen,
+                ColorRange::Limited => false,
+                ColorRange::Full => true,
+            };
+            self.converter.set_full_range(full);
             let shown = self.converter.show(&f, upscale_to, self.settings.frame_gen);
             self.video = Some((
                 shown.texture,

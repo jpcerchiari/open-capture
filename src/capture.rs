@@ -23,6 +23,9 @@ pub struct Frame {
     pub pixels: Pixels,
     /// Looks like what cards send when no HDMI signal reaches them, see [`looks_like_no_signal`].
     pub no_signal: bool,
+    /// Has luma well outside 16-235, so the card sends full-range video, see
+    /// [`exceeds_limited_range`].
+    pub full_range: bool,
 }
 
 impl Frame {
@@ -32,19 +35,24 @@ impl Frame {
         let luma = (w * h) as usize;
         // Lengths are checked so a padded or truncated buffer takes the CPU path instead of
         // being misread by the shader.
-        let (pixels, no_signal) = match buf.source_frame_format() {
-            FrameFormat::NV12 if even && raw.len() == luma * 3 / 2 => (
-                Pixels::Nv12(raw.to_vec()),
-                looks_like_no_signal(raw[..luma].iter().copied()),
-            ),
-            FrameFormat::YUYV if even && raw.len() == luma * 2 => (
-                Pixels::Yuyv(raw.to_vec()),
-                looks_like_no_signal(raw.iter().step_by(2).copied()),
-            ),
-            // Decoded RGB loses the luma level that tells no signal from a black scene
-            // (both become 0), so no detection here.
+        let (pixels, no_signal, full_range) = match buf.source_frame_format() {
+            FrameFormat::NV12 if even && raw.len() == luma * 3 / 2 => {
+                let y = || raw[..luma].iter().copied();
+                let no_signal = looks_like_no_signal(y());
+                let full = !no_signal && exceeds_limited_range(y());
+                (Pixels::Nv12(raw.to_vec()), no_signal, full)
+            }
+            FrameFormat::YUYV if even && raw.len() == luma * 2 => {
+                let y = || raw.iter().step_by(2).copied();
+                let no_signal = looks_like_no_signal(y());
+                let full = !no_signal && exceeds_limited_range(y());
+                (Pixels::Yuyv(raw.to_vec()), no_signal, full)
+            }
+            // Decoded RGB loses the luma levels these checks need (no signal and black both
+            // become 0), so none here.
             _ => (
                 Pixels::Rgba(buf.decode_image::<RgbAFormat>()?.into_raw()),
+                false,
                 false,
             ),
         };
@@ -52,6 +60,7 @@ impl Frame {
             size: [w, h],
             pixels,
             no_signal,
+            full_range,
         })
     }
 }
@@ -65,6 +74,19 @@ fn looks_like_no_signal(luma: impl Iterator<Item = u8>) -> bool {
         (lo, hi) = (lo.min(v), hi.max(v));
     }
     hi.saturating_sub(lo) < 4 && lo > 3 && hi < 16
+}
+
+/// Limited-range video keeps luma within 16-235 but for slight overshoots. Some cards send
+/// full-range video instead (the MS2130 does with consoles set to full RGB), which shown as
+/// limited loses its highlights and shadows: a frame with a noticeable share of luma far
+/// outside 16-235 reveals it.
+fn exceeds_limited_range(luma: impl Iterator<Item = u8>) -> bool {
+    let (mut n, mut out) = (0u32, 0u32);
+    for v in luma.step_by(97) {
+        n += 1;
+        out += u32::from(!(10..=240).contains(&v));
+    }
+    out * 1000 > n * 3
 }
 
 #[derive(Default)]
@@ -239,6 +261,24 @@ mod tests {
         c.handled(ms(0));
         let skipped = (0..20).take_while(|_| c.is_stale(ms(0))).count();
         assert_eq!(skipped, CatchUp::MAX_SKIPPED as usize);
+    }
+
+    #[test]
+    fn tells_full_range_frames() {
+        let frame = |f: fn(usize) -> u8| (0..1920 * 1080).map(f);
+        // Limited range, even with dark and bright areas and a few overshoots.
+        assert!(!exceeds_limited_range(frame(|i| 16 + (i % 220) as u8)));
+        assert!(!exceeds_limited_range(frame(|i| if i % 1000 == 0 {
+            250
+        } else {
+            120
+        })));
+        // Full range: highlights at 255 and shadows at 0 on 2% of the picture.
+        assert!(exceeds_limited_range(frame(|i| match i % 100 {
+            0 => 255,
+            1 => 0,
+            _ => 128,
+        })));
     }
 
     #[test]

@@ -29,6 +29,8 @@ pub struct Converter {
     upscaled_id: Option<egui::TextureId>,
     interpolator: Interpolator,
     mid_id: Option<egui::TextureId>,
+    /// Treat YCbCr as full range (0-255) instead of limited (16-235).
+    full_range: bool,
 }
 
 /// What [`Converter::show`] put on screen.
@@ -328,7 +330,28 @@ impl Converter {
             upscaled_id: None,
             interpolator,
             mid_id: None,
+            full_range: false,
         }
+    }
+
+    /// Sets whether captured YCbCr uses the full 0-255 range; applies from the next frame.
+    pub fn set_full_range(&mut self, full: bool) {
+        if full != self.full_range {
+            self.full_range = full;
+            if let Some(t) = &self.target {
+                self.write_params(t.size, t.mode);
+            }
+        }
+    }
+
+    fn write_params(&self, size: [u32; 2], mode: u32) {
+        // SD sources use BT.601 colors, HD ones BT.709.
+        let bt709 = u32::from(size[1] >= 720);
+        let params: Vec<u8> = [mode, bt709, u32::from(self.full_range), 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        self.queue.write_buffer(&self.params, 0, &params);
     }
 
     /// Converts `frame` on the GPU and shows it. With `upscale_to` (the on-screen size in
@@ -517,13 +540,7 @@ impl Converter {
         );
         let mid = texture(wgpu::TextureFormat::Rgba8Unorm, size, OUTPUT_USAGE);
 
-        // SD sources use BT.601 colors, HD ones BT.709.
-        let bt709 = u32::from(size[1] >= 720);
-        let params: Vec<u8> = [mode, bt709, 0, 0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        self.queue.write_buffer(&self.params, 0, &params);
+        self.write_params(size, mode);
 
         let views: Vec<_> = planes
             .iter()
@@ -655,6 +672,7 @@ mod tests {
                 size: [4, 2],
                 pixels,
                 no_signal: false,
+                full_range: false,
             },
             None,
         ) else {
@@ -676,6 +694,7 @@ mod tests {
                 size: [4, 2],
                 pixels,
                 no_signal: false,
+                full_range: false,
             },
             None,
         ) else {
@@ -697,6 +716,7 @@ mod tests {
             size: [8, 4],
             pixels: Pixels::Rgba(rgba),
             no_signal: false,
+            full_range: false,
         };
         let Some(out) = convert_on_gpu(frame, Some([16, 8])) else {
             return eprintln!("no GPU adapter, skipped");
@@ -729,6 +749,7 @@ mod tests {
             size: [w as u32, h as u32],
             pixels: Pixels::Rgba(image(dx, dy)),
             no_signal: false,
+            full_range: false,
         };
         let Some(mut conv) = gpu() else {
             return eprintln!("no GPU adapter, skipped");
@@ -757,5 +778,28 @@ mod tests {
         let blended = mean_error(&|i| (a[i * 4] as f32 + b[i * 4] as f32) / 2.0);
         assert!(generated < 2.0, "generated frame off by {generated}");
         assert!(blended > 20.0, "blending alone should not pass: {blended}");
+    }
+
+    #[test]
+    fn full_range_keeps_levels() {
+        // Neutral grey at luma 235: white when limited, 235 when full range.
+        let frame = || Frame {
+            size: [2, 2],
+            pixels: Pixels::Nv12(vec![235, 235, 235, 235, 128, 128]),
+            no_signal: false,
+            full_range: false,
+        };
+        let Some(mut conv) = gpu() else {
+            return eprintln!("no GPU adapter, skipped");
+        };
+        let mut level = |full| {
+            conv.set_full_range(full);
+            let mut encoder = conv.device.create_command_encoder(&Default::default());
+            conv.render(&frame(), None, false, &mut encoder);
+            conv.queue.submit([encoder.finish()]);
+            read(&conv, &conv.target.as_ref().unwrap().output)[0]
+        };
+        assert!(close(level(false), WHITE));
+        assert!(close(level(true), [235, 235, 235]));
     }
 }

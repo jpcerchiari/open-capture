@@ -5,6 +5,8 @@
 struct Params {
     mode: u32,
     bt709: u32,
+    // 1: YCbCr uses the full 0-255 range, as some cards send it; 0: the usual 16-235.
+    full_range: u32,
 }
 
 @group(0) @binding(0) var tex0: texture_2d<f32>;
@@ -18,11 +20,16 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
-// Limited-range YCbCr to RGB: BT.709 for HD, BT.601 for SD.
+// YCbCr to RGB: BT.709 for HD, BT.601 for SD.
 fn yuv_to_rgb(y: f32, u: f32, v: f32) -> vec4<f32> {
-    let l = (y - 16.0 / 255.0) * (255.0 / 219.0);
-    let cb = (u - 0.5) * (255.0 / 224.0);
-    let cr = (v - 0.5) * (255.0 / 224.0);
+    var l = (y - 16.0 / 255.0) * (255.0 / 219.0);
+    var cb = (u - 0.5) * (255.0 / 224.0);
+    var cr = (v - 0.5) * (255.0 / 224.0);
+    if params.full_range == 1u {
+        l = y;
+        cb = u - 0.5;
+        cr = v - 0.5;
+    }
     var rgb: vec3<f32>;
     if params.bt709 == 1u {
         rgb = vec3<f32>(l + 1.5748 * cr, l - 0.1873 * cb - 0.4681 * cr, l + 1.8556 * cb);
