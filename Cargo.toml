@@ -1,6 +1,6 @@
 [package]
 name = "open-capture"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2024"
 description = "Native viewer for capture cards with fullscreen and resolution/frame rate selection"
 license = "MIT"
