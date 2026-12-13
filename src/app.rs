@@ -63,6 +63,8 @@ struct Settings {
     fsr: bool,
     /// Show a generated frame between each two captured ones, see [`crate::interp`].
     frame_gen: bool,
+    /// Holds sound back this long to line it up with the picture, which arrives later.
+    audio_delay_ms: f32,
 }
 
 impl Default for Settings {
@@ -73,6 +75,7 @@ impl Default for Settings {
             volume: 1.0,
             fsr: true,
             frame_gen: false,
+            audio_delay_ms: 0.0,
         }
     }
 }
@@ -337,7 +340,11 @@ impl App {
         self.audio = None;
         self.audio_error = None;
         if let Some(name) = &wanted {
-            match Audio::start(name, self.settings.volume) {
+            match Audio::start(
+                name,
+                self.settings.volume,
+                self.settings.audio_delay_ms / 1000.0,
+            ) {
                 Ok(a) => self.audio = Some(a),
                 Err(e) => self.audio_error = Some(format!("Audio: {e}")),
             }
@@ -527,6 +534,16 @@ impl App {
                 self.set_fullscreen(!self.fullscreen);
             }
         });
+    }
+
+    /// How long to hold sound back: the user's setting, plus the half frame that frame
+    /// generation delays the picture by.
+    fn audio_delay(&self, active: Option<CameraFormat>) -> f32 {
+        let frame_gen = match (self.settings.frame_gen, active) {
+            (true, Some(f)) => 0.5 / f.frame_rate().max(1) as f32,
+            _ => 0.0,
+        };
+        self.settings.audio_delay_ms / 1000.0 + frame_gen
     }
 
     fn apply_volume(&self) {
@@ -732,6 +749,13 @@ impl App {
         {
             self.apply_volume();
         }
+        ui::caption(ui, "Delay");
+        ui.add(
+            egui::Slider::new(&mut self.settings.audio_delay_ms, 0.0..=300.0)
+                .step_by(5.0)
+                .custom_formatter(|v, _| format!("{v:.0} ms")),
+        );
+        ui::caption(ui, "Raise it if the sound comes before the picture.");
         if let Some(e) = &self.audio_error {
             ui.colored_label(ui::BAD, e);
         }
@@ -816,6 +840,9 @@ impl eframe::App for App {
             }
             active = s.active;
             error = s.error.clone().or(error);
+        }
+        if let Some(a) = &self.audio {
+            a.set_delay(self.audio_delay(active));
         }
 
         // Uploaded after the lock is released, so the capture thread never waits on the GPU.
