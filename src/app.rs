@@ -130,9 +130,6 @@ pub struct App {
     full_range_seen: bool,
     /// When to show the next frame of a frame generation sequence, and which: step `k` of `n`.
     next_step: Option<(Instant, u32, u32)>,
-    /// With frame generation, a newly captured frame waits until then, so one that arrives early,
-    /// as USB cards' frames often do in pairs, does not cut short the sequence before it.
-    hold_until: Option<Instant>,
     pacer: Pacer,
     audio: Option<Audio>,
     audio_name: Option<String>,
@@ -222,7 +219,6 @@ impl App {
             video_px: None,
             no_signal_since: None,
             next_step: None,
-            hold_until: None,
             full_range_seen: false,
             pacer: Pacer::start(cc.egui_ctx.clone()),
             audio: None,
@@ -1544,14 +1540,6 @@ fn fit(video: egui::Vec2, area: Rect) -> Rect {
     Rect::from_center_size(area.center(), video * scale)
 }
 
-/// Whether a newly captured frame may be shown now: not while a frame generation sequence still
-/// has frames to show (a later repaint shows them once due), nor before `hold_until`.
-fn may_take(now: Instant, next_step: Option<Instant>, hold_until: Option<Instant>) -> bool {
-    // Some slack, so a card a little faster than its nominal rate is never held back.
-    let slack = Duration::from_millis(2);
-    next_step.is_none() && hold_until.is_none_or(|t| now + slack >= t)
-}
-
 /// Aligns `rect` to whole physical pixels, so an upscaled frame of exactly its size is shown
 /// texel for pixel instead of being resampled again.
 fn snap_to_pixels(rect: Rect, pixels_per_point: f32) -> Rect {
@@ -1579,12 +1567,13 @@ impl eframe::App for App {
         let (mut active, mut error, mut frame) = (None, self.devices.error.clone(), None);
         if let Some(cap) = &self.capture {
             let mut s = cap.state.lock().unwrap();
-            if may_take(
-                Instant::now(),
-                self.next_step.map(|(at, ..)| at),
-                self.hold_until,
-            ) {
+            // A frame that comes before its predecessor's frame generation sequence is over waits
+            // for it, rather than cut it short: the repaints shown at the display's refresh rate
+            // can put the sequence's last step a little past the next frame's arrival.
+            if self.next_step.is_none() {
                 frame = s.frame.take();
+            } else if s.frame.is_some() {
+                ui.ctx().request_repaint();
             }
             if !s.formats.is_empty() {
                 self.formats = std::mem::take(&mut s.formats);
@@ -1633,10 +1622,6 @@ impl eframe::App for App {
                     self.next_step = Some((next, k + 1, n));
                 } else {
                     *texture = self.converter.show_real(upscale_to);
-                    // The next captured frame starts its sequence a step later, as if on time.
-                    let hold = Instant::now() + frame_interval(active) / n;
-                    self.hold_until = Some(hold);
-                    self.pacer.wake_at(hold);
                 }
                 self.display_rate.tick();
             }
@@ -1742,26 +1727,6 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn early_frames_wait_their_turn() {
-        let now = Instant::now();
-        let ms = Duration::from_millis;
-        assert!(may_take(now, None, None));
-        assert!(
-            !may_take(now, Some(now + ms(5)), None),
-            "sequence still going"
-        );
-        assert!(
-            !may_take(now, Some(now - ms(5)), None),
-            "an overdue step goes first"
-        );
-        assert!(
-            !may_take(now, None, Some(now + ms(6))),
-            "held after the real frame"
-        );
-        assert!(may_take(now, None, Some(now + ms(1))), "within the slack");
-    }
 
     #[test]
     fn steps_through_options() {
