@@ -8,6 +8,7 @@ use std::sync::Arc;
 use eframe::egui::mutex::RwLock;
 use eframe::egui_wgpu::{self, wgpu};
 
+use crate::ambient::Ambient;
 use crate::capture::{Frame, Pixels};
 use crate::interp::Interpolator;
 
@@ -31,6 +32,8 @@ pub struct Converter {
     mid_id: Option<egui::TextureId>,
     /// Treat YCbCr as full range (0-255) instead of limited (16-235).
     full_range: bool,
+    ambient: Ambient,
+    ambient_id: Option<egui::TextureId>,
 }
 
 /// What [`Converter::show`] put on screen.
@@ -301,6 +304,9 @@ impl Converter {
         let easu = fullscreen_pipeline(&device, &fsr, "easu", Some(&fsr_layout));
         let rcas = fullscreen_pipeline(&device, &fsr, "rcas", Some(&fsr_layout));
         let interpolator = Interpolator::new(&device);
+        let ambient = Ambient::new(&device);
+        let mut ambient_id = None;
+        register(&renderer, &device, &ambient.texture, &mut ambient_id);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("convert params"),
             size: 16,
@@ -331,6 +337,8 @@ impl Converter {
             interpolator,
             mid_id: None,
             full_range: false,
+            ambient,
+            ambient_id,
         }
     }
 
@@ -414,6 +422,11 @@ impl Converter {
         }
     }
 
+    /// A tiny blurred copy of the picture, eased over time, to light up the black bars.
+    pub fn ambient(&self) -> Option<egui::TextureId> {
+        self.ambient_id
+    }
+
     /// Shows another generated frame, at time `t` between the previous and latest captured ones.
     pub fn show_generated(&mut self, upscale_to: Option<[u32; 2]>, t: f32) -> egui::TextureId {
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -464,6 +477,8 @@ impl Converter {
         encoder: &mut wgpu::CommandEncoder,
     ) -> Source {
         self.convert(frame, generate > 1, encoder);
+        let output = &self.target.as_ref().expect("converted").output;
+        self.ambient.update(&self.device, encoder, output);
         let target = self.target.as_ref().expect("converted");
         let source = if generate > 1 && target.has_prev {
             let t = target;
@@ -639,6 +654,7 @@ impl Converter {
         // The FSR and frame generation passes read the old textures.
         self.upscale = None;
         self.interpolator.reset();
+        self.ambient.reset();
         self.target = Some(Target {
             size,
             mode,
@@ -883,6 +899,41 @@ mod tests {
         conv.queue.submit([encoder.finish()]);
         let third = error(&read(&conv, mid), image(4));
         assert!(third < 9.0, "edges off by {third} a third of the way");
+    }
+
+    #[test]
+    fn ambient_light_settles_on_the_picture() {
+        let Some(mut conv) = gpu() else {
+            return eprintln!("no GPU adapter, skipped");
+        };
+        let frame = |rgb: [u8; 3]| Frame {
+            size: [64, 36],
+            pixels: Pixels::Rgba([rgb[0], rgb[1], rgb[2], 255].repeat(64 * 36)),
+            no_signal: false,
+            full_range: false,
+        };
+        let mut show = |rgb, times| {
+            for _ in 0..times {
+                let mut encoder = conv.device.create_command_encoder(&Default::default());
+                conv.render(&frame(rgb), None, 1, &mut encoder);
+                conv.queue.submit([encoder.finish()]);
+            }
+            read(&conv, &conv.ambient.texture)
+        };
+        // Eases in rather than jumping on a cut...
+        let first = show([200, 40, 40], 1);
+        assert!(first[0][0] < 40, "jumped to {:?}", first[0]);
+        // ...and settles on the colour; 8-bit blending stalls a few levels short.
+        let settled = show([200, 40, 40], 120);
+        assert!(
+            settled.iter().all(|p| close_within(*p, [200, 40, 40], 8)),
+            "{:?}",
+            settled[0]
+        );
+    }
+
+    fn close_within(a: [u8; 4], b: [u8; 3], tolerance: u8) -> bool {
+        a.iter().zip(b).all(|(&x, y)| x.abs_diff(y) <= tolerance)
     }
 
     #[test]
