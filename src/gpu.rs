@@ -393,7 +393,7 @@ mod tests {
         let Some(out) = convert_on_gpu(Frame {
             size: [4, 2],
             pixels,
-            blank: false,
+            no_signal: false,
         }) else {
             return eprintln!("no GPU adapter, skipped");
         };
@@ -411,7 +411,7 @@ mod tests {
         let Some(out) = convert_on_gpu(Frame {
             size: [4, 2],
             pixels,
-            blank: false,
+            no_signal: false,
         }) else {
             return eprintln!("no GPU adapter, skipped");
         };

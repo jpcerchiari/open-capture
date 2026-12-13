@@ -21,8 +21,8 @@ pub enum Pixels {
 pub struct Frame {
     pub size: [u32; 2],
     pub pixels: Pixels,
-    /// Every pixel has the same brightness: what cards send when no HDMI signal reaches them.
-    pub blank: bool,
+    /// Looks like what cards send when no HDMI signal reaches them, see [`looks_like_no_signal`].
+    pub no_signal: bool,
 }
 
 impl Frame {
@@ -32,36 +32,39 @@ impl Frame {
         let luma = (w * h) as usize;
         // Lengths are checked so a padded or truncated buffer takes the CPU path instead of
         // being misread by the shader.
-        let (pixels, blank) = match buf.source_frame_format() {
+        let (pixels, no_signal) = match buf.source_frame_format() {
             FrameFormat::NV12 if even && raw.len() == luma * 3 / 2 => (
                 Pixels::Nv12(raw.to_vec()),
-                is_blank(raw[..luma].iter().copied()),
+                looks_like_no_signal(raw[..luma].iter().copied()),
             ),
             FrameFormat::YUYV if even && raw.len() == luma * 2 => (
                 Pixels::Yuyv(raw.to_vec()),
-                is_blank(raw.iter().step_by(2).copied()),
+                looks_like_no_signal(raw.iter().step_by(2).copied()),
             ),
-            _ => {
-                let rgba = buf.decode_image::<RgbAFormat>()?.into_raw();
-                let blank = is_blank(rgba.iter().step_by(4).copied());
-                (Pixels::Rgba(rgba), blank)
-            }
+            // Decoded RGB loses the luma level that tells no signal from a black scene
+            // (both become 0), so no detection here.
+            _ => (
+                Pixels::Rgba(buf.decode_image::<RgbAFormat>()?.into_raw()),
+                false,
+            ),
         };
         Ok(Self {
             size: [w, h],
             pixels,
-            blank,
+            no_signal,
         })
     }
 }
 
-/// True when sampled channel values barely vary.
-fn is_blank(values: impl Iterator<Item = u8>) -> bool {
+/// A flat picture at a level between the two standard blacks: luma 0 (full-range video) and
+/// 16 (limited range). A game's black screen sits at one of those; MS2130 cards fill frames
+/// with luma 7 when no HDMI signal reaches them.
+fn looks_like_no_signal(luma: impl Iterator<Item = u8>) -> bool {
     let (mut lo, mut hi) = (u8::MAX, u8::MIN);
-    for v in values.step_by(97) {
+    for v in luma.step_by(97) {
         (lo, hi) = (lo.min(v), hi.max(v));
     }
-    hi.saturating_sub(lo) < 4
+    hi.saturating_sub(lo) < 4 && lo > 3 && hi < 16
 }
 
 #[derive(Default)]
@@ -241,8 +244,17 @@ mod tests {
     #[test]
     fn detects_no_signal_frames() {
         // Y plane of the frames an MS2130 card sends with no HDMI input.
-        assert!(is_blank(std::iter::repeat_n(7, 1920 * 1080)));
+        assert!(looks_like_no_signal(std::iter::repeat_n(7, 1920 * 1080)));
+        // A game's black screen in limited or full range, with or without a little noise.
+        assert!(!looks_like_no_signal(std::iter::repeat_n(16, 1920 * 1080)));
+        assert!(!looks_like_no_signal(std::iter::repeat_n(0, 1920 * 1080)));
+        assert!(!looks_like_no_signal(
+            (0..1920 * 1080).map(|i| (i % 3) as u8)
+        ));
+        assert!(!looks_like_no_signal(
+            (0..1920 * 1080).map(|i| 16 + (i % 3) as u8)
+        ));
         let picture = (0..1920 * 1080).map(|i| (i % 251) as u8);
-        assert!(!is_blank(picture));
+        assert!(!looks_like_no_signal(picture));
     }
 }

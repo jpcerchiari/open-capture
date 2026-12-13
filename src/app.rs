@@ -12,7 +12,7 @@ use crate::devices::{self, Devices, Watcher};
 use crate::formats;
 use crate::gpu::Converter;
 
-/// A blank picture this long is reported as a missing HDMI signal, not a dark scene.
+/// How long frames must look like no signal before saying so, to ride out brief glitches.
 const NO_SIGNAL_AFTER: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -63,8 +63,8 @@ pub struct App {
     converter: Converter,
     /// GPU texture with the latest frame, and the frame's size in pixels.
     video: Option<(egui::TextureId, egui::Vec2)>,
-    /// Since when frames have been blank, see [`crate::capture::Frame::blank`].
-    blank_since: Option<Instant>,
+    /// Since when frames have looked like no signal, see [`crate::capture::Frame::no_signal`].
+    no_signal_since: Option<Instant>,
     audio: Option<Audio>,
     audio_name: Option<String>,
     audio_error: Option<String>,
@@ -91,7 +91,7 @@ impl App {
                     .expect("eframe is built with the wgpu renderer"),
             ),
             video: None,
-            blank_since: None,
+            no_signal_since: None,
             audio: None,
             audio_name: None,
             audio_error: None,
@@ -138,7 +138,7 @@ impl App {
     fn close(&mut self) {
         self.capture = None;
         self.video = None;
-        self.blank_since = None;
+        self.no_signal_since = None;
         self.formats.clear();
         self.current = None;
     }
@@ -150,7 +150,7 @@ impl App {
         // Drop the old capture first: it joins its thread and frees the device.
         self.capture = None;
         self.video = None;
-        self.blank_since = None;
+        self.no_signal_since = None;
         let Some(info) = self.info(&key) else { return };
         let index = info.index().clone();
         let format = self.settings.per_device.get(&key).and_then(|d| d.format);
@@ -386,9 +386,9 @@ impl eframe::App for App {
         if let Some(f) = frame {
             let id = self.converter.show(&f);
             self.video = Some((id, egui::vec2(f.size[0] as f32, f.size[1] as f32)));
-            self.blank_since = f
-                .blank
-                .then(|| self.blank_since.unwrap_or_else(Instant::now));
+            self.no_signal_since = f
+                .no_signal
+                .then(|| self.no_signal_since.unwrap_or_else(Instant::now));
         }
 
         if !self.fullscreen {
@@ -399,29 +399,26 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE.fill(Color32::BLACK))
             .show(ui, |ui| {
                 let area = ui.max_rect();
-                let no_signal = self.blank_since.is_some_and(|t| t.elapsed() >= NO_SIGNAL_AFTER);
-                match self.video {
-                    Some((id, size)) if !no_signal => {
-                        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                        ui.painter().image(id, fit(size, area), uv, Color32::WHITE);
-                    }
-                    _ => {
-                        let msg = if self.devices.video.is_empty() {
-                            "No capture device found"
-                        } else if no_signal {
-                            "No signal\n\nThe card is working but receives no picture.\nCheck that the console is on and its HDMI cable\ngoes into the card's HDMI IN port."
-                        } else {
-                            "Waiting for video…"
-                        };
-                        let font = egui::FontId::proportional(20.0);
-                        ui.painter().text(
-                            area.center(),
-                            egui::Align2::CENTER_CENTER,
-                            msg,
-                            font,
-                            Color32::GRAY,
-                        );
-                    }
+                let no_signal = self
+                    .no_signal_since
+                    .is_some_and(|t| t.elapsed() >= NO_SIGNAL_AFTER);
+                if let Some((id, size)) = self.video {
+                    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    ui.painter().image(id, fit(size, area), uv, Color32::WHITE);
+                }
+                // Drawn over the video, never instead of it, so a misjudged dark scene stays visible.
+                let msg = if self.devices.video.is_empty() {
+                    Some("No capture device found")
+                } else if no_signal {
+                    Some("No signal\n\nThe card is working but receives no picture.\nCheck that the console is on and its HDMI cable\ngoes into the card's HDMI IN port.")
+                } else if self.video.is_none() {
+                    Some("Waiting for video…")
+                } else {
+                    None
+                };
+                if let Some(msg) = msg {
+                    let font = egui::FontId::proportional(20.0);
+                    ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, msg, font, Color32::GRAY);
                 }
                 if ui
                     .interact(area, ui.scope_id().with("video"), Sense::click())
