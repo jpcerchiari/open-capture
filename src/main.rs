@@ -8,6 +8,8 @@ mod devices;
 mod formats;
 mod gpu;
 mod interp;
+mod snapshot;
+mod ui;
 
 fn main() -> eframe::Result {
     // Asks for camera permission on macOS; a no-op elsewhere.

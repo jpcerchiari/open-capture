@@ -2851,6 +2851,8 @@ version = "0.1.9"
 dependencies = [
  "cpal",
  "eframe",
+ "egui",
+ "image",
  "nokhwa",
  "pollster",
  "serde",

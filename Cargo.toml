@@ -9,6 +9,8 @@ repository = "https://github.com/jpcerchiari/open-capture"
 [dependencies]
 cpal = "0.18.2"
 eframe = { version = "0.38", features = ["persistence"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 nokhwa = { version = "0.10.11", features = ["input-native", "serialize"] }
 serde = { version = "1.0.230", features = ["derive"] }
 

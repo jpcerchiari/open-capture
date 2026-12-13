@@ -334,6 +334,52 @@ impl Converter {
         }
     }
 
+    /// The latest captured frame as shown (colours converted, not upscaled or generated):
+    /// its size and tightly packed RGBA bytes.
+    pub fn snapshot(&self) -> Option<([u32; 2], Vec<u8>)> {
+        let target = self.target.as_ref()?;
+        Some((target.size, self.read_texture(&target.output)?))
+    }
+
+    /// Copies an Rgba8 texture back from the GPU, waiting for it.
+    fn read_texture(&self, texture: &wgpu::Texture) -> Option<Vec<u8>> {
+        let [w, h] = [texture.width(), texture.height()];
+        let row = (4 * w).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: u64::from(row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        rx.recv().ok()?.ok()?;
+        let data = buffer.slice(..).get_mapped_range().ok()?;
+        Some(
+            data.chunks(row as usize)
+                .flat_map(|r| &r[..4 * w as usize])
+                .copied()
+                .collect(),
+        )
+    }
+
     /// Sets whether captured YCbCr uses the full 0-255 range; applies from the next frame.
     pub fn set_full_range(&mut self, full: bool) {
         if full != self.full_range {
@@ -611,46 +657,8 @@ mod tests {
     }
 
     fn read(conv: &Converter, texture: &wgpu::Texture) -> Vec<[u8; 4]> {
-        let (device, queue) = (&conv.device, &conv.queue);
-        let [w, h] = [texture.width(), texture.height()];
-
-        let row = (4 * w).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (row * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: None,
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([encoder.finish()]);
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let data = buffer.slice(..).get_mapped_range().unwrap();
-        (0..h)
-            .flat_map(|y| (0..w).map(move |x| (y, x)))
-            .map(|(y, x)| {
-                let i = (y * row + x * 4) as usize;
-                [data[i], data[i + 1], data[i + 2], data[i + 3]]
-            })
-            .collect()
+        let bytes = conv.read_texture(texture).expect("readback");
+        bytes.chunks(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
     }
 
     fn close(a: [u8; 4], b: [u8; 3]) -> bool {

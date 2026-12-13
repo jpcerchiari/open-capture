@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc;
 
 use std::time::{Duration, Instant};
 
@@ -11,11 +13,14 @@ use crate::capture::Capture;
 use crate::devices::{self, Devices, Watcher};
 use crate::formats;
 use crate::gpu::Converter;
+use crate::snapshot;
+use crate::ui;
 
 /// How long frames must look like no signal before saying so, to ride out brief glitches.
 const NO_SIGNAL_AFTER: Duration = Duration::from_millis(1500);
-/// The mouse pointer hides when left still over the video this long, as video players do.
-const HIDE_POINTER_AFTER: f32 = 2.0;
+/// Controls and pointer hide when the mouse is left still this long, as video players do.
+const HIDE_CONTROLS_AFTER: f32 = 2.5;
+const TOAST_FOR: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 enum AudioChoice {
@@ -119,10 +124,59 @@ pub struct App {
     audio_name: Option<String>,
     audio_error: Option<String>,
     fullscreen: bool,
+    settings_open: bool,
+    /// Where the floating controls were drawn last frame: hovering them keeps them shown.
+    controls_rects: Vec<Rect>,
+    toasts: Vec<Toast>,
+    /// A screenshot being written in the background.
+    saving: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    capture_rate: RateMeter,
+    display_rate: RateMeter,
+}
+
+/// A short message over the video, like "Screenshot saved".
+struct Toast {
+    text: String,
+    /// A file it refers to, offered to be shown in the file browser.
+    path: Option<PathBuf>,
+    error: bool,
+    until: Instant,
+}
+
+/// Events per second, averaged over about a second.
+#[derive(Default)]
+struct RateMeter {
+    count: u32,
+    since: Option<Instant>,
+    last: Option<Instant>,
+    rate: f32,
+}
+
+impl RateMeter {
+    fn tick(&mut self) {
+        let now = Instant::now();
+        self.count += 1;
+        self.last = Some(now);
+        let since = *self.since.get_or_insert(now);
+        let elapsed = now - since;
+        if elapsed >= Duration::from_secs(1) {
+            self.rate = self.count as f32 / elapsed.as_secs_f32();
+            (self.count, self.since) = (0, Some(now));
+        }
+    }
+
+    /// The rate, or 0 once events stopped coming.
+    fn rate(&self) -> f32 {
+        match self.last {
+            Some(t) if t.elapsed() < Duration::from_millis(1500) => self.rate,
+            _ => 0.0,
+        }
+    }
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext) -> Self {
+        ui::apply_theme(&cc.egui_ctx);
         let settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
@@ -150,7 +204,36 @@ impl App {
             audio_name: None,
             audio_error: None,
             fullscreen: false,
+            settings_open: false,
+            controls_rects: Vec::new(),
+            toasts: Vec::new(),
+            saving: None,
+            capture_rate: RateMeter::default(),
+            display_rate: RateMeter::default(),
         }
+    }
+
+    fn toast(&mut self, text: impl Into<String>, path: Option<PathBuf>, error: bool) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            path,
+            error,
+            until: Instant::now() + TOAST_FOR,
+        });
+    }
+
+    /// Saves the current frame as a PNG, in the background.
+    fn screenshot(&mut self) {
+        let Some((size, rgba)) = self.converter.snapshot() else {
+            return self.toast("No video to capture yet", None, true);
+        };
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(snapshot::save_png(size, rgba));
+            ctx.request_repaint();
+        });
+        self.saving = Some(rx);
     }
 
     fn info(&self, key: &str) -> Option<&CameraInfo> {
@@ -276,156 +359,389 @@ impl App {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, active: Option<CameraFormat>, error: Option<String>) {
-        ui.horizontal_wrapped(|ui| {
-            let mut picked_device = None;
-            let current_label = self
-                .current
-                .as_deref()
-                .and_then(|k| self.info(k))
-                .map(|i| self.device_label(i))
-                .unwrap_or_else(|| "No device".into());
-            egui::ComboBox::from_label("Device")
-                .selected_text(current_label)
-                .show_ui(ui, |ui| {
-                    for d in &self.devices.video {
-                        let key = devices::video_key(d);
-                        if ui
-                            .selectable_label(
-                                Some(&key) == self.current.as_ref(),
-                                self.device_label(d),
-                            )
-                            .clicked()
-                        {
-                            picked_device = Some(key);
-                        }
-                    }
-                });
-            if let Some(key) = picked_device.filter(|k| Some(k) != self.current.as_ref()) {
-                self.open(key);
-            }
+    fn device_name(&self) -> String {
+        self.current
+            .as_deref()
+            .and_then(|k| self.info(k))
+            .map(|i| self.device_label(i))
+            .unwrap_or_else(|| "No capture device".into())
+    }
 
-            let mut picked = None;
-            let res_label = |r: nokhwa::utils::Resolution| format!("{}x{}", r.width(), r.height());
-            egui::ComboBox::from_label("Resolution")
-                .selected_text(
-                    active
-                        .map(|f| res_label(f.resolution()))
-                        .unwrap_or_default(),
-                )
-                .show_ui(ui, |ui| {
-                    for r in formats::resolutions(&self.formats) {
-                        let selected = active.map(|f| f.resolution()) == Some(r);
-                        if ui.selectable_label(selected, res_label(r)).clicked() {
-                            let fps = active.map_or(0, |f| f.frame_rate());
-                            picked = formats::pick(&self.formats, r, fps);
-                        }
-                    }
-                });
-            egui::ComboBox::from_label("FPS")
-                .selected_text(
-                    active
-                        .map(|f| f.frame_rate().to_string())
-                        .unwrap_or_default(),
-                )
-                .show_ui(ui, |ui| {
-                    let Some(active) = active else { return };
-                    for (fps, available) in formats::frame_rates(&self.formats, active.resolution())
-                    {
-                        let button =
-                            egui::Button::selectable(fps == active.frame_rate(), fps.to_string());
-                        if ui
-                            .add_enabled(available, button)
-                            .on_disabled_hover_text("Not supported at this resolution")
-                            .clicked()
-                        {
-                            picked = formats::pick(&self.formats, active.resolution(), fps);
-                        }
-                    }
-                });
-            if picked.is_some() && picked != active {
-                self.set_format(picked);
+    /// Status line over the top of the video: device, format, enhancements and frame rates.
+    fn top_bar(
+        &self,
+        ui: &mut egui::Ui,
+        active: Option<CameraFormat>,
+        no_signal: bool,
+        error: bool,
+    ) {
+        ui.horizontal(|ui| {
+            let (color, status) = if error {
+                (ui::BAD, "Error")
+            } else if self.current.is_none() {
+                (ui::TEXT_DIM, "No device")
+            } else if no_signal {
+                (ui::WARN, "No signal")
+            } else if self.video.is_some() {
+                (ui::OK, "Live")
+            } else {
+                (ui::WARN, "Starting")
+            };
+            ui::dot(ui, color);
+            ui.label(egui::RichText::new(self.device_name()).strong());
+            ui::chip(ui, status, color);
+            if let Some(f) = active {
+                let r = f.resolution();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}×{} · {} fps",
+                        r.width(),
+                        r.height(),
+                        f.frame_rate()
+                    ))
+                    .color(ui::TEXT_DIM),
+                );
             }
-
-            let choice = self.device_settings().audio.clone();
-            let mut new_choice = None;
-            let auto_label = match (&choice, &self.audio_name) {
-                (AudioChoice::Auto, Some(n)) => format!("Auto ({n})"),
-                _ => "Auto".into(),
-            };
-            let label = match &choice {
-                AudioChoice::Auto => auto_label.clone(),
-                AudioChoice::Off => "Off".into(),
-                AudioChoice::Device(d) => d.clone(),
-            };
-            egui::ComboBox::from_label("Audio")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    let mut option = |ui: &mut egui::Ui, value: AudioChoice, text: String| {
-                        if ui.selectable_label(value == choice, text).clicked() {
-                            new_choice = Some(value);
-                        }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (shown, captured) = (self.display_rate.rate(), self.capture_rate.rate());
+                if captured > 0.0 {
+                    let text = if self.settings.frame_gen {
+                        format!("{captured:.0} → {shown:.0} fps")
+                    } else {
+                        format!("{shown:.0} fps")
                     };
-                    option(ui, AudioChoice::Auto, auto_label);
-                    option(ui, AudioChoice::Off, "Off".into());
-                    // Line and capture inputs first; microphones are rarely what you want here.
-                    let (mics, lines): (Vec<_>, Vec<_>) =
-                        self.devices.audio.iter().partition(|a| a.microphone);
-                    for a in lines {
-                        option(ui, AudioChoice::Device(a.name.clone()), a.name.clone());
+                    ui::chip(ui, &text, ui::TEXT);
+                }
+                if self.settings.frame_gen {
+                    // A display refreshing slower than twice the capture rate has no room
+                    // for the generated frames; they then only add delay.
+                    if captured > 0.0 && shown < captured * 1.5 {
+                        ui::chip(ui, "Frame gen: display too slow", ui::WARN).on_hover_text(
+                            "This display refreshes too slowly to show the extra frames. Use a faster display or turn frame generation off.",
+                        );
+                    } else {
+                        ui::chip(ui, "Frame gen", ui::ACCENT_2);
                     }
-                    if !mics.is_empty() {
-                        ui.separator();
-                        ui.weak("Microphones");
-                        for a in mics {
-                            option(ui, AudioChoice::Device(a.name.clone()), a.name.clone());
-                        }
-                    }
-                });
-            if let Some(c) = new_choice.filter(|c| *c != choice) {
-                self.device_settings().audio = c;
-                self.sync_audio();
-            }
-            if ui
-                .add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text("Volume"))
-                .changed()
-                && let Some(a) = &self.audio
-            {
-                a.set_volume(self.settings.volume);
-            }
+                }
+                if self.settings.fsr && self.upscaling() {
+                    ui::chip(ui, "FSR", ui::ACCENT_2);
+                }
+                if self.full_range() {
+                    ui::chip(ui, "Full range", ui::TEXT_DIM);
+                }
+            });
+        });
+    }
 
-            let range = self.device_settings().color_range;
-            let auto = if self.full_range_seen { "Auto (full)" } else { "Auto (limited)" };
-            let label = |r| match r {
-                ColorRange::Auto => auto,
-                ColorRange::Limited => "Limited",
-                ColorRange::Full => "Full",
-            };
-            egui::ComboBox::from_label("Colors")
-                .selected_text(label(range))
-                .show_ui(ui, |ui| {
-                    for r in [ColorRange::Auto, ColorRange::Limited, ColorRange::Full] {
-                        if ui.selectable_label(range == r, label(r)).clicked() {
-                            self.device_settings().color_range = r;
-                        }
-                    }
-                })
-                .response
-                .on_hover_text("Black and white levels. Washed-out or crushed colors? Try the other range.");
-            ui.checkbox(&mut self.settings.fsr, "FSR")
-                .on_hover_text("Sharper upscaling (AMD FSR 1) when the video is shown larger than captured, e.g. 720p on a 1080p screen");
-            ui.checkbox(&mut self.settings.frame_gen, "Frame gen").on_hover_text(
-                "Doubles the frame rate with a generated frame between each two captured ones, \
-                 like Lossless Scaling. Smoother, but every frame shows half a frame later \
-                 (about 8 ms at 60 fps) and fast motion can show artifacts.",
-            );
-            if ui.button("Fullscreen (F11)").clicked() {
-                self.set_fullscreen(true);
+    /// Whether the video is shown larger than captured.
+    fn upscaling(&self) -> bool {
+        match (self.video, self.video_px) {
+            (Some((_, size)), Some([w, h])) => w as f32 > size.x && h as f32 > size.y,
+            _ => false,
+        }
+    }
+
+    fn full_range(&self) -> bool {
+        let range = self
+            .current
+            .as_ref()
+            .and_then(|k| self.settings.per_device.get(k))
+            .map(|d| d.color_range)
+            .unwrap_or_default();
+        match range {
+            ColorRange::Auto => self.full_range_seen,
+            ColorRange::Limited => false,
+            ColorRange::Full => true,
+        }
+    }
+
+    /// The floating buttons at the bottom.
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let has_video = self.video.is_some();
+            if ui
+                .add_enabled_ui(has_video, |ui| ui::icon_button(ui, "📷", false))
+                .inner
+                .on_hover_text("Screenshot (F12)")
+                .clicked()
+            {
+                self.screenshot();
             }
-            for e in [error, self.audio_error.clone()].into_iter().flatten() {
-                ui.colored_label(Color32::LIGHT_RED, e);
+            ui.separator();
+            let muted = self.settings.volume == 0.0 || self.audio.is_none();
+            let icon = match self.settings.volume {
+                _ if muted => "🔇",
+                v if v < 0.5 => "🔉",
+                _ => "🔊",
+            };
+            let hint = match &self.audio_name {
+                Some(name) => format!("Audio: {name}"),
+                None => "No audio input".into(),
+            };
+            if ui::icon_button(ui, icon, false)
+                .on_hover_text(hint)
+                .clicked()
+                && self.audio.is_some()
+            {
+                // Mute toggles between silence and full volume.
+                self.settings.volume = if self.settings.volume > 0.0 { 0.0 } else { 1.0 };
+                self.apply_volume();
+            }
+            ui.spacing_mut().slider_width = 110.0;
+            if ui
+                .add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).show_value(false))
+                .changed()
+            {
+                self.apply_volume();
+            }
+            ui.separator();
+            if ui::icon_button(ui, "⚙", self.settings_open)
+                .on_hover_text("Settings")
+                .clicked()
+            {
+                self.settings_open = !self.settings_open;
+            }
+            let (icon, hint) = match self.fullscreen {
+                true => ("🗗", "Exit fullscreen (F11 or Esc)"),
+                false => ("⛶", "Fullscreen (F11)"),
+            };
+            if ui::icon_button(ui, icon, false)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                self.set_fullscreen(!self.fullscreen);
             }
         });
+    }
+
+    fn apply_volume(&self) {
+        if let Some(a) = &self.audio {
+            a.set_volume(self.settings.volume);
+        }
+    }
+
+    /// The settings drawer.
+    fn settings_panel(&mut self, ui: &mut egui::Ui, active: Option<CameraFormat>) {
+        ui.horizontal(|ui| {
+            ui.heading("Settings");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui::icon_button(ui, "✖", false)
+                    .on_hover_text("Close (Esc)")
+                    .clicked()
+                {
+                    self.settings_open = false;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui::section(ui, "📹", "Source", |ui| self.source_settings(ui, active));
+            ui.add_space(6.0);
+            ui::section(ui, "🔊", "Audio", |ui| self.audio_settings(ui));
+            ui.add_space(6.0);
+            ui::section(ui, "✨", "Enhancements", |ui| {
+                ui::switch_row(
+                    ui,
+                    "FSR upscaling",
+                    "Sharper picture with AMD FSR 1 when the video is shown larger than captured, e.g. 720p on a bigger screen.",
+                    &mut self.settings.fsr,
+                );
+                ui.add_space(4.0);
+                ui::switch_row(
+                    ui,
+                    "Frame generation",
+                    "Doubles the frame rate with a generated frame between each two captured ones, like Lossless Scaling. Smoother, but frames show half a frame later (about 8 ms at 60 fps) and fast motion can show artifacts.",
+                    &mut self.settings.frame_gen,
+                );
+            });
+            ui.add_space(6.0);
+            ui::section(ui, "📷", "Screenshots", |ui| {
+                let dir = snapshot::media_dir("Pictures");
+                ui::caption(ui, &format!("F12 saves the picture as captured, as PNG, to {}", dir.display()));
+                if ui.button("📁  Open folder").clicked() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    snapshot::reveal(&dir.join("."));
+                }
+            });
+            ui.add_space(6.0);
+            ui::section(ui, "ℹ", "About", |ui| {
+                ui.label(format!("Open Capture {}", env!("CARGO_PKG_VERSION")));
+                ui.hyperlink_to("github.com/jpcerchiari/open-capture", env!("CARGO_PKG_REPOSITORY"));
+                ui::caption(ui, "F11 fullscreen · F12 screenshot · double-click the video for fullscreen");
+            });
+        });
+    }
+
+    fn source_settings(&mut self, ui: &mut egui::Ui, active: Option<CameraFormat>) {
+        ui::caption(ui, "Device");
+        let mut picked_device = None;
+        egui::ComboBox::from_id_salt("device")
+            .width(ui.available_width())
+            .selected_text(self.device_name())
+            .show_ui(ui, |ui| {
+                for d in &self.devices.video {
+                    let key = devices::video_key(d);
+                    let selected = Some(&key) == self.current.as_ref();
+                    if ui
+                        .selectable_label(selected, self.device_label(d))
+                        .clicked()
+                    {
+                        picked_device = Some(key);
+                    }
+                }
+            });
+        if let Some(key) = picked_device.filter(|k| Some(k) != self.current.as_ref()) {
+            self.open(key);
+        }
+        let Some(active) = active else { return };
+
+        let mut picked = None;
+        ui::caption(ui, "Resolution");
+        let res_label = |r: nokhwa::utils::Resolution| format!("{} × {}", r.width(), r.height());
+        egui::ComboBox::from_id_salt("resolution")
+            .width(ui.available_width())
+            .selected_text(res_label(active.resolution()))
+            .show_ui(ui, |ui| {
+                for r in formats::resolutions(&self.formats) {
+                    if ui
+                        .selectable_label(active.resolution() == r, res_label(r))
+                        .clicked()
+                    {
+                        picked = formats::pick(&self.formats, r, active.frame_rate());
+                    }
+                }
+            });
+
+        ui::caption(ui, "Frame rate");
+        let rates: Vec<_> = formats::frame_rates(&self.formats, active.resolution())
+            .into_iter()
+            .rev()
+            .take(6)
+            .collect();
+        let options: Vec<_> = rates
+            .iter()
+            .rev()
+            .map(|&(fps, ok)| {
+                (
+                    fps,
+                    fps.to_string(),
+                    (!ok).then_some("Not supported at this resolution"),
+                )
+            })
+            .collect();
+        if let Some(fps) = ui::segmented(ui, active.frame_rate(), &options) {
+            picked = formats::pick(&self.formats, active.resolution(), fps);
+        }
+        if picked.is_some() && picked != Some(active) {
+            self.set_format(picked);
+        }
+
+        ui::caption(ui, "Colors");
+        let range = self.device_settings().color_range;
+        let auto = if self.full_range_seen {
+            "Auto · full"
+        } else {
+            "Auto · limited"
+        };
+        let options = [
+            (ColorRange::Auto, auto.to_string(), None),
+            (ColorRange::Limited, "Limited".to_string(), None),
+            (ColorRange::Full, "Full".to_string(), None),
+        ];
+        if let Some(r) = ui::segmented(ui, range, &options) {
+            self.device_settings().color_range = r;
+        }
+        ui::caption(
+            ui,
+            "Washed-out blacks or blown-out highlights? Try the other range.",
+        );
+    }
+
+    fn audio_settings(&mut self, ui: &mut egui::Ui) {
+        let choice = self.device_settings().audio.clone();
+        let mut new_choice = None;
+        let auto_label = match (&choice, &self.audio_name) {
+            (AudioChoice::Auto, Some(n)) => format!("Auto ({n})"),
+            _ => "Auto".into(),
+        };
+        let label = match &choice {
+            AudioChoice::Auto => auto_label.clone(),
+            AudioChoice::Off => "Off".into(),
+            AudioChoice::Device(d) => d.clone(),
+        };
+        ui::caption(ui, "Input");
+        egui::ComboBox::from_id_salt("audio")
+            .width(ui.available_width())
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                let mut option = |ui: &mut egui::Ui, value: AudioChoice, text: String| {
+                    if ui.selectable_label(value == choice, text).clicked() {
+                        new_choice = Some(value);
+                    }
+                };
+                option(ui, AudioChoice::Auto, auto_label);
+                option(ui, AudioChoice::Off, "Off".into());
+                // Line and capture inputs first; microphones are rarely what you want here.
+                let (mics, lines): (Vec<_>, Vec<_>) =
+                    self.devices.audio.iter().partition(|a| a.microphone);
+                for a in lines {
+                    option(ui, AudioChoice::Device(a.name.clone()), a.name.clone());
+                }
+                if !mics.is_empty() {
+                    ui.separator();
+                    ui.weak("Microphones");
+                    for a in mics {
+                        option(ui, AudioChoice::Device(a.name.clone()), a.name.clone());
+                    }
+                }
+            });
+        if let Some(c) = new_choice.filter(|c| *c != choice) {
+            self.device_settings().audio = c;
+            self.sync_audio();
+        }
+        ui::caption(ui, "Volume");
+        ui.spacing_mut().slider_width = ui.available_width() - 72.0;
+        if ui
+            .add(
+                egui::Slider::new(&mut self.settings.volume, 0.0..=1.0)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .changed()
+        {
+            self.apply_volume();
+        }
+        if let Some(e) = &self.audio_error {
+            ui.colored_label(ui::BAD, e);
+        }
+    }
+
+    /// A message in the middle of the screen when there is no picture.
+    fn center_card(ui: &mut egui::Ui, area: Rect, icon: &str, title: &str, hint: &str) {
+        let painter = ui.painter();
+        let c = area.center();
+        painter.text(
+            c - egui::vec2(0.0, 48.0),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            egui::FontId::proportional(44.0),
+            ui::TEXT_DIM,
+        );
+        painter.text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(24.0),
+            ui::TEXT,
+        );
+        painter.text(
+            c + egui::vec2(0.0, 30.0),
+            egui::Align2::CENTER_TOP,
+            hint,
+            egui::FontId::proportional(15.0),
+            ui::TEXT_DIM,
+        );
     }
 }
 
@@ -453,11 +769,22 @@ impl eframe::App for App {
             self.on_devices_changed(d);
         }
 
-        let (f11, esc) = ui.input(|i| (i.key_pressed(Key::F11), i.key_pressed(Key::Escape)));
+        let (f11, f12, esc) = ui.input(|i| {
+            (
+                i.key_pressed(Key::F11),
+                i.key_pressed(Key::F12),
+                i.key_pressed(Key::Escape),
+            )
+        });
         if f11 {
             self.set_fullscreen(!self.fullscreen);
+        } else if esc && self.settings_open {
+            self.settings_open = false;
         } else if esc && self.fullscreen {
             self.set_fullscreen(false);
+        }
+        if f12 {
+            self.screenshot();
         }
 
         let (mut active, mut error, mut frame) = (None, self.devices.error.clone(), None);
@@ -475,12 +802,10 @@ impl eframe::App for App {
         let upscale_to = self.video_px.filter(|_| self.settings.fsr);
         if let Some(f) = frame {
             self.full_range_seen |= f.full_range;
-            let full = match self.device_settings().color_range {
-                ColorRange::Auto => self.full_range_seen,
-                ColorRange::Limited => false,
-                ColorRange::Full => true,
-            };
+            let full = self.full_range();
             self.converter.set_full_range(full);
+            self.capture_rate.tick();
+            self.display_rate.tick();
             let shown = self.converter.show(&f, upscale_to, self.settings.frame_gen);
             self.video = Some((
                 shown.texture,
@@ -501,21 +826,50 @@ impl eframe::App for App {
         {
             if let Some((texture, _)) = &mut self.video {
                 *texture = self.converter.show_real(upscale_to);
+                self.display_rate.tick();
             }
             self.real_due = None;
         }
 
-        if !self.fullscreen {
-            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui, active, error));
+        if let Some(rx) = &self.saving
+            && let Ok(result) = rx.try_recv()
+        {
+            self.saving = None;
+            match result {
+                Ok(path) => self.toast("Screenshot saved", Some(path), false),
+                Err(e) => self.toast(format!("Screenshot failed: {e}"), None, true),
+            }
         }
+        self.toasts.retain(|t| t.until > Instant::now());
 
-        egui::CentralPanel::default()
+        let no_signal = self
+            .no_signal_since
+            .is_some_and(|t| t.elapsed() >= NO_SIGNAL_AFTER);
+
+        // Controls show while the mouse moves, over them, or with nothing else to look at.
+        let still = ui.input(|i| i.pointer.time_since_last_movement());
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let over_controls =
+            pointer.is_some_and(|p| self.controls_rects.iter().any(|r| r.contains(p)));
+        let show_controls = self.settings_open
+            || over_controls
+            || still < HIDE_CONTROLS_AFTER
+            || self.video.is_none()
+            || no_signal;
+        if show_controls && still < HIDE_CONTROLS_AFTER {
+            // Nothing else may repaint when it is time to hide (no video frames).
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f32(HIDE_CONTROLS_AFTER - still));
+        }
+        let fade =
+            ui.ctx()
+                .animate_bool_with_time(egui::Id::unique("controls"), show_controls, 0.25);
+        self.controls_rects.clear();
+
+        let central = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::BLACK))
             .show(ui, |ui| {
                 let area = ui.max_rect();
-                let no_signal = self
-                    .no_signal_since
-                    .is_some_and(|t| t.elapsed() >= NO_SIGNAL_AFTER);
                 if let Some((id, size)) = self.video {
                     let ppp = ui.ctx().pixels_per_point();
                     let rect = snap_to_pixels(fit(size, area), ppp);
@@ -525,35 +879,110 @@ impl eframe::App for App {
                     ui.painter().image(id, rect, uv, Color32::WHITE);
                 }
                 // Drawn over the video, never instead of it, so a misjudged dark scene stays visible.
-                let msg = if self.devices.video.is_empty() {
-                    Some("No capture device found")
+                if self.devices.video.is_empty() {
+                    Self::center_card(ui, area, "🎮", "No capture device found", "Plug in a capture card; it shows up here automatically.");
                 } else if no_signal {
-                    Some("No signal\n\nThe card is working but receives no picture.\nCheck that the console is on and its HDMI cable\ngoes into the card's HDMI IN port.")
+                    Self::center_card(ui, area, "📺", "No signal", "The card works but receives no picture. Check that the console is on\nand its HDMI cable goes into the card's HDMI IN port.");
                 } else if self.video.is_none() {
-                    Some("Waiting for video…")
-                } else {
-                    None
-                };
-                if let Some(msg) = msg {
-                    let font = egui::FontId::proportional(20.0);
-                    ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, msg, font, Color32::GRAY);
+                    Self::center_card(ui, area, "⏳", "Waiting for video…", "");
                 }
                 let video = ui.interact(area, ui.scope_id().with("video"), Sense::click());
                 if video.double_clicked() {
                     self.set_fullscreen(!self.fullscreen);
                 }
-                if video.hovered() {
-                    let still = ui.input(|i| i.pointer.time_since_last_movement());
-                    if still >= HIDE_POINTER_AFTER {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                    } else {
-                        // Without video frames nothing else repaints when it is time to hide.
-                        ui.ctx().request_repaint_after(Duration::from_secs_f32(
-                            HIDE_POINTER_AFTER - still,
-                        ));
+                if video.hovered() && !show_controls {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                }
+                area
+            });
+        let area = central.inner;
+
+        if fade > 0.0 {
+            // Top: a scrim keeps the status readable over bright pictures.
+            let top = Rect::from_min_size(area.min, egui::vec2(area.width(), 110.0));
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("scrim"),
+            ));
+            ui::vertical_gradient(
+                &painter,
+                top,
+                Color32::from_black_alpha((170.0 * fade) as u8),
+                Color32::TRANSPARENT,
+            );
+            let error = error.or_else(|| self.audio_error.clone());
+            let bar = egui::Area::new(egui::Id::unique("top_bar"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(area.min + egui::vec2(20.0, 16.0))
+                .show(ui.ctx(), |ui| {
+                    ui.set_opacity(fade);
+                    ui.set_width(area.width() - 40.0);
+                    self.top_bar(ui, active, no_signal, error.is_some());
+                    if let Some(e) = &error {
+                        ui.colored_label(ui::BAD, e);
                     }
+                });
+            self.controls_rects.push(bar.response.rect);
+
+            let pill = egui::Area::new(egui::Id::unique("controls"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+                .show(ui.ctx(), |ui| {
+                    ui.set_opacity(fade);
+                    ui::surface().show(ui, |ui| self.controls(ui));
+                });
+            self.controls_rects.push(pill.response.rect);
+        }
+
+        if self.settings_open {
+            let width = 360.0_f32.min(area.width() - 32.0);
+            let drawer = egui::Area::new(egui::Id::unique("settings"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
+                .show(ui.ctx(), |ui| {
+                    ui::surface()
+                        .inner_margin(egui::Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width(width);
+                            ui.set_max_height(area.height() - 64.0);
+                            self.settings_panel(ui, active);
+                        });
+                });
+            self.controls_rects.push(drawer.response.rect);
+        }
+
+        // Toasts sit above the controls, always visible while they last.
+        let mut reveal = None;
+        egui::Area::new(egui::Id::unique("toasts"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(20.0, -24.0))
+            .interactable(true)
+            .show(ui.ctx(), |ui| {
+                for t in &self.toasts {
+                    ui::surface().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (icon, color) = match t.error {
+                                true => ("⚠", ui::BAD),
+                                false => ("✔", ui::OK),
+                            };
+                            ui.label(egui::RichText::new(icon).color(color));
+                            ui.label(&t.text);
+                            if let Some(path) = &t.path
+                                && ui.link("Show in folder").clicked()
+                            {
+                                reveal = Some(path.clone());
+                            }
+                        });
+                    });
                 }
             });
+        if let Some(path) = reveal {
+            snapshot::reveal(&path);
+        }
+        if let Some(t) = self.toasts.iter().map(|t| t.until).min() {
+            ui.ctx()
+                .request_repaint_after(t.saturating_duration_since(Instant::now()));
+        }
     }
 }
 
