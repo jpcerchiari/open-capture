@@ -72,7 +72,7 @@ pub mod wmf {
                     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
                     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_FRAME_RATE,
                     MF_MT_FRAME_RATE_RANGE_MAX, MF_MT_FRAME_RATE_RANGE_MIN, MF_MT_FRAME_SIZE,
-                    MF_MT_SUBTYPE, MF_READWRITE_DISABLE_CONVERTERS,
+                    MF_LOW_LATENCY, MF_MT_SUBTYPE, MF_READWRITE_DISABLE_CONVERTERS,
                 },
             },
             System::Com::{CoInitializeEx, CoUninitialize, COINIT},
@@ -486,6 +486,10 @@ pub mod wmf {
                                 error: why.to_string(),
                             });
                         }
+
+                        // Patched for open-capture: ask Media Foundation not to queue frames, so
+                        // the picture stays live (capture cards feed games being played).
+                        let _ = unsafe { attr.SetUINT32(&MF_LOW_LATENCY, u32::from(true)) };
 
                         attr
                     };

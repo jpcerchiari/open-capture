@@ -19,6 +19,11 @@ fn main() -> eframe::Result {
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
                     .expect("bundled icon is a valid PNG"),
             ),
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            // One queued frame instead of two: the picture is a game being played.
+            surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY,
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(

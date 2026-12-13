@@ -3,6 +3,7 @@ use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use nokhwa::Camera;
 
@@ -111,6 +112,51 @@ impl Drop for Capture {
     }
 }
 
+/// Keeps the picture live. Media Foundation queues up to ~5 frames; once a hiccup fills that
+/// queue, reading at the card's own pace never drains it and the picture stays up to 100 ms
+/// behind for good. A frame that arrives at once although we weren't busy was waiting in that
+/// queue, so it is skipped in favour of the next one.
+struct CatchUp {
+    interval: Duration,
+    /// A third of the frame interval: queued frames return in 2-3 ms, live ones near a full interval.
+    instant: Duration,
+    /// How long handling the previous frame took.
+    busy: Duration,
+    skipped: u32,
+}
+
+impl CatchUp {
+    /// Bounds skipping in case a backend never blocks.
+    const MAX_SKIPPED: u32 = 8;
+
+    fn new(fps: u32) -> Self {
+        let interval = Duration::from_secs(1) / fps.max(1);
+        Self {
+            interval,
+            instant: interval / 3,
+            busy: Duration::ZERO,
+            skipped: 0,
+        }
+    }
+
+    fn is_stale(&mut self, waited: Duration) -> bool {
+        // A frame ready at once after a short handling sat in the queue. After handling that took
+        // most of an interval (e.g. MJPEG decode) it just arrived; after more than an interval,
+        // frames piled up again.
+        let queued = self.busy < self.instant || self.busy > self.interval;
+        let stale = waited < self.instant && queued && self.skipped < Self::MAX_SKIPPED;
+        self.skipped = if stale { self.skipped + 1 } else { 0 };
+        if stale {
+            self.busy = Duration::ZERO;
+        }
+        stale
+    }
+
+    fn handled(&mut self, took: Duration) {
+        self.busy = took;
+    }
+}
+
 fn run(
     index: CameraIndex,
     format: Option<CameraFormat>,
@@ -119,20 +165,19 @@ fn run(
     ctx: &egui::Context,
 ) -> Result<(), nokhwa::NokhwaError> {
     let open = |req| Camera::new(index.clone(), RequestedFormat::new::<RgbAFormat>(req));
-    let (mut cam, chosen) = match format.map(|f| open(RequestedFormatType::Exact(f))) {
-        Some(Ok(cam)) => (cam, format),
+    let mut cam = match format.map(|f| open(RequestedFormatType::Exact(f))) {
+        Some(Ok(cam)) => cam,
         // Nothing saved, or the device no longer offers it. We choose ourselves because the
         // driver's "highest" pick can be absurd (2560x1600 on MS2130 cards).
         _ => {
             let mut cam = open(RequestedFormatType::None)?;
             let all = cam.compatible_camera_formats().unwrap_or_default();
-            let chosen = formats::default_format(&all);
-            if let Some(f) = chosen {
+            if let Some(f) = formats::default_format(&all) {
                 cam.set_camera_requset(RequestedFormat::new::<RgbAFormat>(
                     RequestedFormatType::Exact(f),
                 ))?;
             }
-            (cam, chosen)
+            cam
         }
     };
 
@@ -141,18 +186,25 @@ fn run(
     formats.dedup();
 
     cam.open_stream()?;
+    let active = cam.camera_format();
     {
         let mut s = state.lock().unwrap();
         s.formats = formats;
-        // Media Foundation reads the frame rate back as 1 fps even while streaming at 50,
-        // so report the format we asked for.
-        s.active = chosen.or(Some(cam.camera_format()));
+        s.active = Some(active);
     }
 
+    let mut catch_up = CatchUp::new(active.frame_rate());
     while !stop.load(Ordering::Relaxed) {
-        let frame = Frame::from_buffer(&cam.frame()?)?;
+        let waiting = Instant::now();
+        let buf = cam.frame()?;
+        if catch_up.is_stale(waiting.elapsed()) {
+            continue;
+        }
+        let handling = Instant::now();
+        let frame = Frame::from_buffer(&buf)?;
         state.lock().unwrap().frame = Some(frame);
         ctx.request_repaint();
+        catch_up.handled(handling.elapsed());
     }
     cam.stop_stream()
 }
@@ -160,6 +212,31 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_queued_frames_until_a_live_one() {
+        let ms = Duration::from_millis;
+        let mut c = CatchUp::new(50); // live frames wait ~20 ms
+        c.handled(ms(1));
+        assert!(!c.is_stale(ms(19)), "live frame");
+        c.handled(ms(1));
+        // After a stall, five queued frames come back in 2-3 ms each.
+        for _ in 0..5 {
+            assert!(c.is_stale(ms(2)));
+        }
+        assert!(!c.is_stale(ms(8)), "arrived while waiting: live");
+        // Handling that took most of an interval (e.g. MJPEG decode): the next frame just arrived.
+        c.handled(ms(15));
+        assert!(!c.is_stale(ms(1)));
+        // A hiccup longer than an interval while handling: what is ready at once piled up.
+        c.handled(ms(200));
+        assert!(c.is_stale(ms(1)));
+        // Never skips forever.
+        assert!(!c.is_stale(ms(19)));
+        c.handled(ms(0));
+        let skipped = (0..20).take_while(|_| c.is_stale(ms(0))).count();
+        assert_eq!(skipped, CatchUp::MAX_SKIPPED as usize);
+    }
 
     #[test]
     fn detects_no_signal_frames() {
