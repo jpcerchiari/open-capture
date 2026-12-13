@@ -70,6 +70,8 @@ struct Settings {
     audio_delay_ms: f32,
     /// Lights up the black bars with the picture's colours, see [`crate::ambient`].
     ambient: bool,
+    /// Anti-aliases the picture before FSR upscales it.
+    smooth_edges: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +85,7 @@ impl Default for Settings {
             frame_gen_factor: 2,
             audio_delay_ms: 0.0,
             ambient: true,
+            smooth_edges: true,
         }
     }
 }
@@ -509,6 +512,7 @@ enum Setting {
     Display,
     Ambient,
     Fsr,
+    SmoothEdges,
     FrameGen,
     Screenshots,
     Recordings,
@@ -529,6 +533,7 @@ const SECTION_ROWS: [&[Setting]; 5] = [
         Setting::Display,
         Setting::Ambient,
         Setting::Fsr,
+        Setting::SmoothEdges,
         Setting::FrameGen,
     ],
     &[Setting::Screenshots, Setting::Recordings],
@@ -772,6 +777,7 @@ impl App {
             }
             Setting::Ambient => on_off(self.settings.ambient),
             Setting::Fsr => on_off(self.settings.fsr),
+            Setting::SmoothEdges => on_off(self.settings.smooth_edges),
             Setting::FrameGen => {
                 let list = vec![
                     ("Off".to_string(), Value::Factor(1)),
@@ -816,6 +822,7 @@ impl App {
             (_, Value::Level(ms)) => self.settings.audio_delay_ms = ms,
             (Setting::Display, Value::On(on)) => self.set_fullscreen(on),
             (Setting::Ambient, Value::On(on)) => self.settings.ambient = on,
+            (Setting::SmoothEdges, Value::On(on)) => self.settings.smooth_edges = on,
             (_, Value::On(on)) => self.settings.fsr = on,
             (_, Value::Factor(n)) => {
                 self.settings.frame_gen = n > 1;
@@ -902,6 +909,12 @@ impl App {
                 "FSR upscaling",
                 none(),
                 "Sharper upscaling with AMD FSR 1 when the picture is shown larger than captured."
+                    .into(),
+            ),
+            Setting::SmoothEdges => (
+                "Smooth edges",
+                none(),
+                "Softens the stair-stepped edges of games drawn at low resolution, before FSR enlarges them. Needs FSR upscaling."
                     .into(),
             ),
             Setting::FrameGen => (
@@ -1591,6 +1604,7 @@ impl eframe::App for App {
             self.full_range_seen |= f.full_range;
             let full = self.full_range();
             self.converter.set_full_range(full);
+            self.converter.set_smooth_edges(self.settings.smooth_edges);
             self.capture_rate.tick();
             self.display_rate.tick();
             let factor = self.frame_gen_factor();

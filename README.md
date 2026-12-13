@@ -15,7 +15,7 @@ Plug in your capture card, pick it from the list and play — no OBS scene setup
 - Remembers the last card and each card's resolution, frame rate, audio and color range choice
 - Detects full-range (0-255) video, with a manual override, so blacks and whites look right
 - Fullscreen with letterboxing that keeps the aspect ratio
-- Sharp upscaling with AMD FSR 1 on the GPU when the video is shown larger than captured (e.g. 720p60 on a 1080p or larger screen)
+- Sharp upscaling with AMD FSR 1 on the GPU when the video is shown larger than captured (e.g. 720p60 on a 1080p or larger screen), with optional anti-aliasing (FXAA) beforehand to soften the stair-stepped edges of games drawn at low resolution
 - Optional frame generation on the GPU that doubles or triples the frame rate (e.g. 60 to 120 or 180 fps), like Lossless Scaling, at the cost of up to a frame of delay
 - Console-style interface: status and key prompts over the picture that hide, with the mouse pointer, when the mouse stays still, and a full-screen settings menu driven by the keyboard (Esc, arrows, Tab)
 - Ambient light: the black bars beside the picture (on 21:9 screens, say) glow softly with its colours

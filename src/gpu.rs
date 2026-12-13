@@ -24,6 +24,11 @@ pub struct Converter {
     texture_id: Option<egui::TextureId>,
     easu: wgpu::RenderPipeline,
     rcas: wgpu::RenderPipeline,
+    fxaa: wgpu::RenderPipeline,
+    fxaa_layout: wgpu::BindGroupLayout,
+    linear: wgpu::Sampler,
+    /// Anti-alias the picture before upscaling it.
+    smooth_edges: bool,
     fsr_layout: wgpu::BindGroupLayout,
     fsr_params: wgpu::Buffer,
     upscale: Option<Upscale>,
@@ -59,6 +64,10 @@ struct Upscale {
     to: [u32; 2],
     /// Indexed by [`Source`].
     easu_groups: [wgpu::BindGroup; 2],
+    /// FXAA from each [`Source`], into `smoothed` at the input size, read by `easu_smoothed`.
+    fxaa_groups: [wgpu::BindGroup; 2],
+    smoothed: wgpu::Texture,
+    easu_smoothed: wgpu::BindGroup,
     easu_out: wgpu::Texture,
     rcas_group: wgpu::BindGroup,
     output: wgpu::Texture,
@@ -303,6 +312,14 @@ impl Converter {
         });
         let easu = fullscreen_pipeline(&device, &fsr, "easu", Some(&fsr_layout));
         let rcas = fullscreen_pipeline(&device, &fsr, "rcas", Some(&fsr_layout));
+        let fxaa_module = device.create_shader_module(wgpu::include_wgsl!("fxaa.wgsl"));
+        let fxaa = fullscreen_pipeline(&device, &fxaa_module, "fxaa", None);
+        let fxaa_layout = fxaa.get_bind_group_layout(0);
+        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let interpolator = Interpolator::new(&device);
         let ambient = Ambient::new(&device);
         let mut ambient_id = None;
@@ -330,6 +347,10 @@ impl Converter {
             texture_id: None,
             easu,
             rcas,
+            fxaa,
+            fxaa_layout,
+            linear,
+            smooth_edges: false,
             fsr_layout,
             fsr_params,
             upscale: None,
@@ -389,6 +410,10 @@ impl Converter {
     }
 
     /// Sets whether captured YCbCr uses the full 0-255 range; applies from the next frame.
+    pub fn set_smooth_edges(&mut self, on: bool) {
+        self.smooth_edges = on;
+    }
+
     pub fn set_full_range(&mut self, full: bool) {
         if full != self.full_range {
             self.full_range = full;
@@ -546,23 +571,58 @@ impl Converter {
             };
             let easu_groups = [group(&target.output), group(&target.mid)];
             let rcas_group = group(&easu_out);
+            let smoothed = create_texture(
+                &self.device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                from,
+                OUTPUT_USAGE,
+            );
+            let easu_smoothed = group(&smoothed);
+            let fxaa_group = |input: &wgpu::Texture| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("fxaa"),
+                    layout: &self.fxaa_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(
+                                &input.create_view(&Default::default()),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.linear),
+                        },
+                    ],
+                })
+            };
+            let fxaa_groups = [fxaa_group(&target.output), fxaa_group(&target.mid)];
             register(&self.renderer, &self.device, &output, &mut self.upscaled_id);
             self.upscale = Some(Upscale {
                 from,
                 to,
                 easu_groups,
+                fxaa_groups,
+                smoothed,
+                easu_smoothed,
                 easu_out,
                 rcas_group,
                 output,
             });
         }
         let u = self.upscale.as_ref().expect("built above");
-        draw(
-            encoder,
-            &self.easu,
-            &u.easu_groups[source as usize],
-            &u.easu_out,
-        );
+        let easu_group = if self.smooth_edges {
+            draw(
+                encoder,
+                &self.fxaa,
+                &u.fxaa_groups[source as usize],
+                &u.smoothed,
+            );
+            &u.easu_smoothed
+        } else {
+            &u.easu_groups[source as usize]
+        };
+        draw(encoder, &self.easu, easu_group, &u.easu_out);
         draw(encoder, &self.rcas, &u.rcas_group, &u.output);
     }
 
@@ -776,6 +836,53 @@ mod tests {
             // At the edge, values stay between the two colours.
             assert!(row.iter().all(|p| p[0] >= 252 && p[3] == 255), "{row:?}");
         }
+    }
+
+    #[test]
+    fn fxaa_softens_stair_steps_before_upscaling() {
+        // 16x16, white below a staircase that climbs one row every four columns, as a game
+        // rendered without anti-aliasing draws a shallow edge.
+        let edge = |x: usize| 4 + x / 4;
+        let rgba: Vec<u8> = (0..16)
+            .flat_map(|y| {
+                (0..16).flat_map(move |x| {
+                    if y >= edge(x) {
+                        [255; 4]
+                    } else {
+                        [0, 0, 0, 255]
+                    }
+                })
+            })
+            .collect();
+        let frame = Frame {
+            size: [16, 16],
+            pixels: Pixels::Rgba(rgba),
+            no_signal: false,
+            full_range: false,
+        };
+        let Some(mut conv) = gpu() else {
+            return eprintln!("no GPU adapter, skipped");
+        };
+        let mut run = |smooth| {
+            conv.set_smooth_edges(smooth);
+            let mut encoder = conv.device.create_command_encoder(&Default::default());
+            conv.render(&frame, Some([32, 32]), 1, &mut encoder);
+            conv.queue.submit([encoder.finish()]);
+            read(&conv, &conv.upscale.as_ref().unwrap().smoothed)
+        };
+        run(false);
+        let out = run(true);
+        let grey = |x: usize, y: usize| out[y * 16 + x][0];
+        // Along the edge, pixels next to a step take in-between values...
+        let soft = (0..16)
+            .filter(|&x| {
+                (1..255).contains(&grey(x, edge(x))) || (1..255).contains(&grey(x, edge(x) - 1))
+            })
+            .count();
+        assert!(soft >= 8, "{soft} columns softened");
+        // ...while flat areas far from it stay as they were.
+        assert_eq!(grey(8, 0), 0);
+        assert_eq!(grey(8, 15), 255);
     }
 
     #[test]
