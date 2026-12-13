@@ -3,16 +3,24 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cpal::traits::HostTrait;
+use cpal::DeviceType;
+use cpal::traits::{DeviceTrait, HostTrait};
 use eframe::egui;
 use nokhwa::utils::{ApiBackend, CameraInfo};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioInput {
+    pub name: String,
+    /// Reported as a microphone by the system, so never a capture card's audio.
+    pub microphone: bool,
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Devices {
     pub video: Vec<CameraInfo>,
-    pub audio: Vec<String>,
+    pub audio: Vec<AudioInput>,
     pub error: Option<String>,
 }
 
@@ -52,7 +60,15 @@ fn scan() -> Devices {
     };
     let audio = cpal::default_host()
         .input_devices()
-        .map(|devs| devs.map(|d| d.to_string()).collect())
+        .map(|devs| {
+            devs.map(|d| AudioInput {
+                name: d.to_string(),
+                microphone: d
+                    .description()
+                    .is_ok_and(|x| x.device_type() == DeviceType::Microphone),
+            })
+            .collect()
+        })
         .unwrap_or_default();
     Devices {
         video,
@@ -66,26 +82,63 @@ pub fn video_key(info: &CameraInfo) -> String {
     format!("{}|{}", info.human_name(), info.misc())
 }
 
-/// Capture cards usually expose an audio input whose name contains the video device's name,
-/// e.g. "USB3.0 Capture" and "Digital Audio Interface (USB3.0 Capture)".
-pub fn matching_audio<'a>(video_name: &str, audio: &'a [String]) -> Option<&'a String> {
-    let video_name = video_name.to_lowercase();
+/// The capture card's own audio input, found by name: cards name it after themselves, e.g.
+/// video "USB3 .0 Video" and audio "Digital Audio Interface (USB3.0  Audio)".
+pub fn matching_audio<'a>(video_name: &str, audio: &'a [AudioInput]) -> Option<&'a AudioInput> {
+    let key = name_key(video_name);
+    // Too short to tell devices apart ("usb" would match any USB microphone).
+    if key.len() < 4 {
+        return None;
+    }
     audio
         .iter()
-        .find(|a| a.to_lowercase().contains(&video_name))
+        .filter(|a| !a.microphone)
+        .find(|a| name_key(&a.name).contains(&key))
+}
+
+/// Lowercase, without spaces, punctuation or the words "video" and "audio".
+fn name_key(name: &str) -> String {
+    name.to_lowercase()
+        .split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '.')
+                .collect::<String>()
+        })
+        .filter(|w| w != "video" && w != "audio")
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn input(name: &str, microphone: bool) -> AudioInput {
+        AudioInput {
+            name: name.into(),
+            microphone,
+        }
+    }
+
     #[test]
-    fn finds_audio_named_after_the_card() {
+    fn finds_the_cards_audio_and_skips_microphones() {
+        // Names as Windows reports them for an MS2130 card next to two microphones.
         let audio = [
-            "Microphone (Realtek)".to_string(),
-            "Digital Audio Interface (USB3.0 Capture)".to_string(),
+            input("Microfone (2- USB PnP Audio Device)", true),
+            input("Interface de áudio digital (USB3.0  Audio)", false),
+            input("Microfone (Virtual Desktop Audio)", true),
         ];
-        assert_eq!(matching_audio("USB3.0 Capture", &audio), Some(&audio[1]));
+        assert_eq!(matching_audio("USB3 .0 Video", &audio), Some(&audio[1]));
         assert_eq!(matching_audio("Elgato HD60", &audio), None);
+        // A generic name must not grab a USB microphone.
+        assert_eq!(
+            matching_audio("USB Video", &[input("USB Audio Device", false)]),
+            None
+        );
+        let elgato = [input("Game Capture HD60 S Audio", false)];
+        assert_eq!(
+            matching_audio("Game Capture HD60 S", &elgato),
+            Some(&elgato[0])
+        );
     }
 }

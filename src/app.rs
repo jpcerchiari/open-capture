@@ -178,8 +178,12 @@ impl App {
             None => None,
             Some(name) => match self.device_settings().audio.clone() {
                 AudioChoice::Off => None,
-                AudioChoice::Auto => devices::matching_audio(&name, &self.devices.audio).cloned(),
-                AudioChoice::Device(d) => self.devices.audio.contains(&d).then_some(d),
+                AudioChoice::Auto => {
+                    devices::matching_audio(&name, &self.devices.audio).map(|a| a.name.clone())
+                }
+                AudioChoice::Device(d) => {
+                    self.devices.audio.iter().any(|a| a.name == d).then_some(d)
+                }
             },
         };
         if wanted == self.audio_name {
@@ -301,19 +305,24 @@ impl App {
             egui::ComboBox::from_label("Audio")
                 .selected_text(label)
                 .show_ui(ui, |ui| {
-                    let mut options = vec![
-                        (AudioChoice::Auto, auto_label),
-                        (AudioChoice::Off, "Off".into()),
-                    ];
-                    options.extend(
-                        self.devices
-                            .audio
-                            .iter()
-                            .map(|a| (AudioChoice::Device(a.clone()), a.clone())),
-                    );
-                    for (option, text) in options {
-                        if ui.selectable_label(option == choice, text).clicked() {
-                            new_choice = Some(option);
+                    let mut option = |ui: &mut egui::Ui, value: AudioChoice, text: String| {
+                        if ui.selectable_label(value == choice, text).clicked() {
+                            new_choice = Some(value);
+                        }
+                    };
+                    option(ui, AudioChoice::Auto, auto_label);
+                    option(ui, AudioChoice::Off, "Off".into());
+                    // Line and capture inputs first; microphones are rarely what you want here.
+                    let (mics, lines): (Vec<_>, Vec<_>) =
+                        self.devices.audio.iter().partition(|a| a.microphone);
+                    for a in lines {
+                        option(ui, AudioChoice::Device(a.name.clone()), a.name.clone());
+                    }
+                    if !mics.is_empty() {
+                        ui.separator();
+                        ui.weak("Microphones");
+                        for a in mics {
+                            option(ui, AudioChoice::Device(a.name.clone()), a.name.clone());
                         }
                     }
                 });
