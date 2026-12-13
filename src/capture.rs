@@ -8,16 +8,64 @@ use nokhwa::Camera;
 
 use crate::formats;
 use nokhwa::pixel_format::RgbAFormat;
-use nokhwa::utils::{CameraFormat, CameraIndex, RequestedFormat, RequestedFormatType};
+use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
+
+/// Raw pixels as the device sent them; the GPU converts YUV to RGB.
+pub enum Pixels {
+    Nv12(Vec<u8>),
+    Yuyv(Vec<u8>),
+    Rgba(Vec<u8>),
+}
 
 pub struct Frame {
-    pub size: [usize; 2],
-    pub rgba: Vec<u8>,
+    pub size: [u32; 2],
+    pub pixels: Pixels,
+    /// Every pixel has the same brightness: what cards send when no HDMI signal reaches them.
+    pub blank: bool,
+}
+
+impl Frame {
+    fn from_buffer(buf: &nokhwa::Buffer) -> Result<Self, nokhwa::NokhwaError> {
+        let (w, h) = (buf.resolution().width(), buf.resolution().height());
+        let (raw, even) = (buf.buffer(), w % 2 == 0 && h % 2 == 0);
+        let luma = (w * h) as usize;
+        // Lengths are checked so a padded or truncated buffer takes the CPU path instead of
+        // being misread by the shader.
+        let (pixels, blank) = match buf.source_frame_format() {
+            FrameFormat::NV12 if even && raw.len() == luma * 3 / 2 => (
+                Pixels::Nv12(raw.to_vec()),
+                is_blank(raw[..luma].iter().copied()),
+            ),
+            FrameFormat::YUYV if even && raw.len() == luma * 2 => (
+                Pixels::Yuyv(raw.to_vec()),
+                is_blank(raw.iter().step_by(2).copied()),
+            ),
+            _ => {
+                let rgba = buf.decode_image::<RgbAFormat>()?.into_raw();
+                let blank = is_blank(rgba.iter().step_by(4).copied());
+                (Pixels::Rgba(rgba), blank)
+            }
+        };
+        Ok(Self {
+            size: [w, h],
+            pixels,
+            blank,
+        })
+    }
+}
+
+/// True when sampled channel values barely vary.
+fn is_blank(values: impl Iterator<Item = u8>) -> bool {
+    let (mut lo, mut hi) = (u8::MAX, u8::MIN);
+    for v in values.step_by(97) {
+        (lo, hi) = (lo.min(v), hi.max(v));
+    }
+    hi.saturating_sub(lo) < 4
 }
 
 #[derive(Default)]
 pub struct State {
-    /// Latest decoded frame, taken by the UI.
+    /// Latest frame, taken by the UI.
     pub frame: Option<Frame>,
     pub formats: Vec<CameraFormat>,
     pub active: Option<CameraFormat>,
@@ -102,13 +150,22 @@ fn run(
     }
 
     while !stop.load(Ordering::Relaxed) {
-        let img = cam.frame()?.decode_image::<RgbAFormat>()?;
-        let size = [img.width() as usize, img.height() as usize];
-        state.lock().unwrap().frame = Some(Frame {
-            size,
-            rgba: img.into_raw(),
-        });
+        let frame = Frame::from_buffer(&cam.frame()?)?;
+        state.lock().unwrap().frame = Some(frame);
         ctx.request_repaint();
     }
     cam.stop_stream()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_no_signal_frames() {
+        // Y plane of the frames an MS2130 card sends with no HDMI input.
+        assert!(is_blank(std::iter::repeat_n(7, 1920 * 1080)));
+        let picture = (0..1920 * 1080).map(|i| (i % 251) as u8);
+        assert!(!is_blank(picture));
+    }
 }

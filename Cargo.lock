@@ -2854,6 +2854,7 @@ dependencies = [
  "cpal",
  "eframe",
  "nokhwa",
+ "pollster",
  "serde",
  "winresource",
 ]

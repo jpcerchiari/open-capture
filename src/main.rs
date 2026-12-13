@@ -6,6 +6,7 @@ mod audio;
 mod capture;
 mod devices;
 mod formats;
+mod gpu;
 
 fn main() -> eframe::Result {
     // Asks for camera permission on macOS; a no-op elsewhere.

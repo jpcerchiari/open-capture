@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use eframe::egui::{self, Color32, Key, Rect, Sense, TextureOptions};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, Key, Rect, Sense};
 use nokhwa::utils::{CameraFormat, CameraInfo};
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +10,10 @@ use crate::audio::Audio;
 use crate::capture::Capture;
 use crate::devices::{self, Devices, Watcher};
 use crate::formats;
+use crate::gpu::Converter;
+
+/// A blank picture this long is reported as a missing HDMI signal, not a dark scene.
+const NO_SIGNAL_AFTER: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 enum AudioChoice {
@@ -54,7 +60,11 @@ pub struct App {
     capture: Option<Capture>,
     /// Formats of the current device, kept across restarts so the menus don't flicker.
     formats: Vec<CameraFormat>,
-    texture: Option<egui::TextureHandle>,
+    converter: Converter,
+    /// GPU texture with the latest frame, and the frame's size in pixels.
+    video: Option<(egui::TextureId, egui::Vec2)>,
+    /// Since when frames have been blank, see [`crate::capture::Frame::blank`].
+    blank_since: Option<Instant>,
     audio: Option<Audio>,
     audio_name: Option<String>,
     audio_error: Option<String>,
@@ -75,7 +85,13 @@ impl App {
             current: None,
             capture: None,
             formats: Vec::new(),
-            texture: None,
+            converter: Converter::for_egui(
+                cc.wgpu_render_state
+                    .as_ref()
+                    .expect("eframe is built with the wgpu renderer"),
+            ),
+            video: None,
+            blank_since: None,
             audio: None,
             audio_name: None,
             audio_error: None,
@@ -121,7 +137,8 @@ impl App {
 
     fn close(&mut self) {
         self.capture = None;
-        self.texture = None;
+        self.video = None;
+        self.blank_since = None;
         self.formats.clear();
         self.current = None;
     }
@@ -132,7 +149,8 @@ impl App {
         }
         // Drop the old capture first: it joins its thread and frees the device.
         self.capture = None;
-        self.texture = None;
+        self.video = None;
+        self.blank_since = None;
         let Some(info) = self.info(&key) else { return };
         let index = info.index().clone();
         let format = self.settings.per_device.get(&key).and_then(|d| d.format);
@@ -344,24 +362,24 @@ impl eframe::App for App {
             self.set_fullscreen(false);
         }
 
-        let (mut active, mut error) = (None, self.devices.error.clone());
+        let (mut active, mut error, mut frame) = (None, self.devices.error.clone(), None);
         if let Some(cap) = &self.capture {
             let mut s = cap.state.lock().unwrap();
-            if let Some(f) = s.frame.take() {
-                let img = egui::ColorImage::from_rgba_unmultiplied(f.size, &f.rgba);
-                match &mut self.texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => {
-                        self.texture =
-                            Some(ui.ctx().load_texture("video", img, TextureOptions::LINEAR))
-                    }
-                }
-            }
+            frame = s.frame.take();
             if !s.formats.is_empty() {
                 self.formats = std::mem::take(&mut s.formats);
             }
             active = s.active;
             error = s.error.clone().or(error);
+        }
+
+        // Uploaded after the lock is released, so the capture thread never waits on the GPU.
+        if let Some(f) = frame {
+            let id = self.converter.show(&f);
+            self.video = Some((id, egui::vec2(f.size[0] as f32, f.size[1] as f32)));
+            self.blank_since = f
+                .blank
+                .then(|| self.blank_since.unwrap_or_else(Instant::now));
         }
 
         if !self.fullscreen {
@@ -372,19 +390,17 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE.fill(Color32::BLACK))
             .show(ui, |ui| {
                 let area = ui.max_rect();
-                match &self.texture {
-                    Some(tex) => {
+                let no_signal = self.blank_since.is_some_and(|t| t.elapsed() >= NO_SIGNAL_AFTER);
+                match self.video {
+                    Some((id, size)) if !no_signal => {
                         let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                        ui.painter().image(
-                            tex.id(),
-                            fit(tex.resolution_vec2(), area),
-                            uv,
-                            Color32::WHITE,
-                        );
+                        ui.painter().image(id, fit(size, area), uv, Color32::WHITE);
                     }
-                    None => {
+                    _ => {
                         let msg = if self.devices.video.is_empty() {
                             "No capture device found"
+                        } else if no_signal {
+                            "No signal\n\nThe card is working but receives no picture.\nCheck that the console is on and its HDMI cable\ngoes into the card's HDMI IN port."
                         } else {
                             "Waiting for video…"
                         };
