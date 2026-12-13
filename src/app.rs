@@ -38,6 +38,8 @@ struct Settings {
     device: Option<String>,
     per_device: HashMap<String, DeviceSettings>,
     volume: f32,
+    /// Upscale with AMD FSR 1 when the video is shown larger than captured.
+    fsr: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             device: None,
             per_device: HashMap::new(),
             volume: 1.0,
+            fsr: true,
         }
     }
 }
@@ -63,6 +66,8 @@ pub struct App {
     converter: Converter,
     /// GPU texture with the latest frame, and the frame's size in pixels.
     video: Option<(egui::TextureId, egui::Vec2)>,
+    /// On-screen size of the video in physical pixels, as last drawn: what FSR upscales to.
+    video_px: Option<[u32; 2]>,
     /// Since when frames have looked like no signal, see [`crate::capture::Frame::no_signal`].
     no_signal_since: Option<Instant>,
     audio: Option<Audio>,
@@ -91,6 +96,7 @@ impl App {
                     .expect("eframe is built with the wgpu renderer"),
             ),
             video: None,
+            video_px: None,
             no_signal_since: None,
             audio: None,
             audio_name: None,
@@ -338,6 +344,8 @@ impl App {
                 a.set_volume(self.settings.volume);
             }
 
+            ui.checkbox(&mut self.settings.fsr, "FSR")
+                .on_hover_text("Sharper upscaling (AMD FSR 1) when the video is shown larger than captured, e.g. 720p on a 1080p screen");
             if ui.button("Fullscreen (F11)").clicked() {
                 self.set_fullscreen(true);
             }
@@ -352,6 +360,14 @@ impl App {
 fn fit(video: egui::Vec2, area: Rect) -> Rect {
     let scale = (area.width() / video.x).min(area.height() / video.y);
     Rect::from_center_size(area.center(), video * scale)
+}
+
+/// Aligns `rect` to whole physical pixels, so an upscaled frame of exactly its size is shown
+/// texel for pixel instead of being resampled again.
+fn snap_to_pixels(rect: Rect, pixels_per_point: f32) -> Rect {
+    let snap =
+        |p: egui::Pos2| ((p.to_vec2() * pixels_per_point).round() / pixels_per_point).to_pos2();
+    Rect::from_min_max(snap(rect.min), snap(rect.max))
 }
 
 impl eframe::App for App {
@@ -384,7 +400,8 @@ impl eframe::App for App {
 
         // Uploaded after the lock is released, so the capture thread never waits on the GPU.
         if let Some(f) = frame {
-            let id = self.converter.show(&f);
+            let upscale_to = self.video_px.filter(|_| self.settings.fsr);
+            let id = self.converter.show(&f, upscale_to);
             self.video = Some((id, egui::vec2(f.size[0] as f32, f.size[1] as f32)));
             self.no_signal_since = f
                 .no_signal
@@ -403,8 +420,12 @@ impl eframe::App for App {
                     .no_signal_since
                     .is_some_and(|t| t.elapsed() >= NO_SIGNAL_AFTER);
                 if let Some((id, size)) = self.video {
+                    let ppp = ui.ctx().pixels_per_point();
+                    let rect = snap_to_pixels(fit(size, area), ppp);
+                    let px = rect.size() * ppp;
+                    self.video_px = Some([px.x.round() as u32, px.y.round() as u32]);
                     let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                    ui.painter().image(id, fit(size, area), uv, Color32::WHITE);
+                    ui.painter().image(id, rect, uv, Color32::WHITE);
                 }
                 // Drawn over the video, never instead of it, so a misjudged dark scene stays visible.
                 let msg = if self.devices.video.is_empty() {

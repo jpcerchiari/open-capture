@@ -14,6 +14,7 @@ Plug in your capture card, pick it from the list and play — no OBS scene setup
 - Plays the card's audio through your speakers, matched to the card automatically, with volume control
 - Remembers the last card and each card's resolution, frame rate and audio choice
 - Fullscreen with letterboxing that keeps the aspect ratio
+- Sharp upscaling with AMD FSR 1 on the GPU when the video is shown larger than captured (e.g. 720p60 on a 1080p or larger screen)
 - Cross-platform: Windows (Media Foundation), Linux (V4L2) and macOS (AVFoundation)
 
 ## Download
