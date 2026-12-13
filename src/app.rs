@@ -1568,8 +1568,8 @@ impl eframe::App for App {
         if let Some(cap) = &self.capture {
             let mut s = cap.state.lock().unwrap();
             // A frame that comes before its predecessor's frame generation sequence is over waits
-            // for it, rather than cut it short: the repaints shown at the display's refresh rate
-            // can put the sequence's last step a little past the next frame's arrival.
+            // for it, rather than cut it short: repaints land on the display's refresh, so the
+            // sequence's last step can come a little after the next frame arrives.
             if self.next_step.is_none() {
                 frame = s.frame.take();
             } else if s.frame.is_some() {
@@ -1587,7 +1587,7 @@ impl eframe::App for App {
 
         // Uploaded after the lock is released, so the capture thread never waits on the GPU.
         let upscale_to = self.video_px.filter(|_| self.settings.fsr);
-        if let Some(f) = frame {
+        if let Some((arrived, f)) = frame {
             self.full_range_seen |= f.full_range;
             let full = self.full_range();
             self.converter.set_full_range(full);
@@ -1600,8 +1600,11 @@ impl eframe::App for App {
                 egui::vec2(f.size[0] as f32, f.size[1] as f32),
             ));
             // The other generated frames, then the real one, follow evenly spread to the next one.
+            // Timed from the frame's arrival rather than from now, which lags it by up to a
+            // refresh or two: timed from now, each sequence would end later, until a frame got
+            // overwritten before it was shown.
             self.next_step = shown.real_pending.then(|| {
-                let at = Instant::now() + frame_interval(active) / factor;
+                let at = arrived + frame_interval(active) / factor;
                 self.pacer.wake_at(at);
                 (at, 1, factor)
             });

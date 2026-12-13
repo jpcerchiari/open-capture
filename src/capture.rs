@@ -93,8 +93,8 @@ fn exceeds_limited_range(luma: impl Iterator<Item = u8>) -> bool {
 
 #[derive(Default)]
 pub struct State {
-    /// Latest frame, taken by the UI.
-    pub frame: Option<Frame>,
+    /// Latest frame, taken by the UI, and when it came from the card.
+    pub frame: Option<(Instant, Frame)>,
     pub formats: Vec<CameraFormat>,
     pub active: Option<CameraFormat>,
     pub error: Option<String>,
@@ -236,7 +236,7 @@ fn run(
             // A full queue drops the frame rather than stall the capture.
             let _ = record.try_send(record::Input::Video(handling, frame.clone()));
         }
-        s.frame = Some(frame);
+        s.frame = Some((handling, frame));
         drop(s);
         ctx.request_repaint();
         catch_up.handled(handling.elapsed());
