@@ -22,7 +22,9 @@ Grab the build for your system from the [latest release](https://github.com/jpce
 | --- | --- |
 | Windows (x86_64) | `open-capture-windows-x86_64.zip` |
 | Linux (x86_64) | `open-capture-linux-x86_64.tar.gz` |
+| Linux (ARM64) | `open-capture-linux-arm64.tar.gz` |
 | macOS (Apple Silicon) | `open-capture-macos-arm64.zip` |
+| macOS (Intel) | `open-capture-macos-x86_64.zip` |
 
 The macOS app is not notarized: the first time, right-click it and choose **Open**.
 
