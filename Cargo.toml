@@ -11,3 +11,6 @@ cpal = "0.18.2"
 eframe = { version = "0.38", features = ["persistence"] }
 nokhwa = { version = "0.10.11", features = ["input-native", "serialize"] }
 serde = { version = "1.0.230", features = ["derive"] }
+
+[build-dependencies]
+winresource = "0.1.34"

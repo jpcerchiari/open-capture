@@ -52,8 +52,9 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           app="Open Capture.app"
-          mkdir -p "$app/Contents/MacOS"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp target/release/open-capture "$app/Contents/MacOS/"
+          cp assets/icon.icns "$app/Contents/Resources/"
           version="${GITHUB_REF_NAME#v}"
           sed "s/VERSION/$version/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
           codesign --force --deep --sign - "$app"

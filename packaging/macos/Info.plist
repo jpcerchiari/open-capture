@@ -10,6 +10,8 @@
     <string>io.github.jpcerchiari.open-capture</string>
     <key>CFBundleExecutable</key>
     <string>open-capture</string>
+    <key>CFBundleIconFile</key>
+    <string>icon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
